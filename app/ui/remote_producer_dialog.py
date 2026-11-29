@@ -521,7 +521,9 @@ class RemoteProducerDialog(QDialog):
         self.web_username_edit = QLineEdit()
         self.web_username_edit.setPlaceholderText("e.g. producer")
         self.osk_controller.register_line_edit(
-            self.web_username_edit, title="Web UI Local Login Username"
+            self.web_username_edit,
+            title="Web UI Local Login Username",
+            group="web_users",
         )
         form.addRow("Username:", self.web_username_edit)
 
@@ -529,7 +531,9 @@ class RemoteProducerDialog(QDialog):
         self.web_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.web_password_edit.setPlaceholderText("Minimum 6 characters")
         self.osk_controller.register_line_edit(
-            self.web_password_edit, title="Web UI Local Login Password", is_password=True
+            self.web_password_edit,
+            title="Web UI Local Login Password",
+            group="web_users",
         )
         form.addRow("Password:", self.web_password_edit)
 
@@ -537,7 +541,9 @@ class RemoteProducerDialog(QDialog):
         self.web_password_confirm_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.web_password_confirm_edit.setPlaceholderText("Confirm password")
         self.osk_controller.register_line_edit(
-            self.web_password_confirm_edit, title="Confirm Web UI Password", is_password=True
+            self.web_password_confirm_edit,
+            title="Confirm Web UI Password",
+            group="web_users",
         )
         form.addRow("Confirm Password:", self.web_password_confirm_edit)
         right_layout.addLayout(form)
