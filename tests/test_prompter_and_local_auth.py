@@ -188,6 +188,93 @@ class TestPrompterEngine(unittest.TestCase):
             self.assertEqual(saved_path, get_whisper_dir(storage_dir) / "ggml-tiny.en.bin")
             self.assertTrue(any(p == 100 for p, _ in progress_events))
 
+    def test_whisper_worker_passes_float32_normalizes_quiet_studio_mic_and_strips_blank_audio(self) -> None:
+        tracker = PrompterTracker(lookahead_words=8)
+        tracker.set_text("Welcome to Alpine Recording Station live broadcast", reset_cursor=True)
+        seen_dtypes = []
+        seen_peaks = []
+        advanced = []
+
+        def fake_transcribe(audio: np.ndarray, _prompt: str) -> str:
+            seen_dtypes.append(audio.dtype)
+            seen_peaks.append(float(np.max(np.abs(audio))))
+            return "[BLANK_AUDIO] welcome to alpine (music)"
+
+        worker = WhisperSpeechWorker(
+            tracker=tracker,
+            on_advance=lambda idx, txt: advanced.append((idx, txt)),
+            transcribe_fn=fake_transcribe,
+        )
+        self.assertTrue(worker.start())
+        try:
+            # 48 kHz quiet studio mic (~-34 dBFS peak, ~-44 dBFS RMS — below old 0.008 RMS gate)
+            t = np.arange(48000, dtype=np.float64) / 48000.0
+            quiet_speech = (0.02 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float64)
+            worker.push_audio(quiet_speech, 48000, is_muted=False)
+            deadline = time.time() + 2.5
+            while not advanced and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(advanced, "Expected quiet studio mic audio to pass VAD and advance cursor")
+            self.assertEqual(advanced[-1][0], 3)
+            self.assertTrue(all(dt == np.float32 for dt in seen_dtypes))
+            self.assertTrue(any(p > 0.15 for p in seen_peaks), "Expected auto-gain normalization for STT copy")
+        finally:
+            worker.stop()
+
+    def test_whisper_cli_command_flags_and_consecutive_error_status(self) -> None:
+        tracker = PrompterTracker(lookahead_words=6)
+        tracker.set_text("Alpha bravo charlie delta echo foxtrot", reset_cursor=True)
+        statuses = []
+
+        def failing_transcribe(_audio: np.ndarray, _prompt: str) -> str:
+            raise RuntimeError("simulated cli failure")
+
+        worker = WhisperSpeechWorker(
+            tracker=tracker,
+            on_status=lambda code, msg: statuses.append((code, msg)),
+            model_name="tiny.en",
+            transcribe_fn=failing_transcribe,
+        )
+        worker._cli_binary = "/usr/bin/whisper-cli"
+        worker._cli_model_path = Path("/storage/.alpine-recorder/whisper/ggml-tiny.en.bin")
+        cmd_fast = worker._build_cli_command("/tmp/in.wav", "Alpha bravo", minimal=False)
+        self.assertIn("-bs", cmd_fast)
+        self.assertIn("-bo", cmd_fast)
+        self.assertIn("-nf", cmd_fast)
+        self.assertIn("-l", cmd_fast)
+        cmd_min = worker._build_cli_command("/tmp/in.wav", "Alpha bravo", minimal=True)
+        self.assertNotIn("-nf", cmd_min)
+
+        self.assertTrue(worker.start())
+        try:
+            loud = np.full(16000, 0.25, dtype=np.float32)
+            worker.push_audio(loud, 16000, is_muted=False)
+            time.sleep(0.35)
+            worker.push_audio(loud, 16000, is_muted=False)
+            deadline = time.time() + 2.5
+            while not any(c == "error" for c, _ in statuses) and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(
+                any(c == "error" and "simulated cli failure" in m for c, m in statuses),
+                f"Expected error status after consecutive failures, got: {statuses}",
+            )
+        finally:
+            worker.stop()
+
+    def test_audio_engine_live_dispatch_downmixes_right_channel_stereo_mic(self) -> None:
+        engine = AudioEngine(simulate_if_empty=True)
+        received = []
+        engine.register_live_audio_listener(
+            lambda mono, sr, muted: received.append((mono.copy(), sr, muted))
+        )
+        # Mic plugged into Right channel only (Left is silent)
+        stereo_block = np.zeros((480, 2), dtype=np.float64)
+        stereo_block[:, 1] = 0.4
+        engine._dispatch_live_input_block(stereo_block, 48000)
+        self.assertEqual(len(received), 1)
+        self.assertFalse(received[0][2])
+        self.assertAlmostEqual(float(np.mean(received[0][0])), 0.2, places=3)
+
 
 class TestLocalWebAuthAndHttpsEndpoints(unittest.TestCase):
     def setUp(self) -> None:

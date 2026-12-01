@@ -540,7 +540,9 @@ class PrompterTracker:
 
         Returns the new ``current_index`` if the cursor advanced, or ``None`` if no match.
         """
-        raw_words = [normalize_word(m.group(0)) for m in _WORD_RE.finditer(transcript or "")]
+        # Strip Whisper non-speech annotations such as [BLANK_AUDIO], (music), [inaudible]
+        cleaned_transcript = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", transcript or "")
+        raw_words = [normalize_word(m.group(0)) for m in _WORD_RE.finditer(cleaned_transcript)]
         heard = [w for w in raw_words if w]
         if not heard:
             return None
@@ -854,6 +856,9 @@ class WhisperSpeechWorker:
         self._model_obj: Any = None
         self._cli_binary: Optional[str] = None
         self._cli_model_path: Optional[Path] = None
+        self._cli_timeout_sec: float = 12.0
+        self._cli_use_minimal_flags: bool = False
+        self._consecutive_errors: int = 0
         self._status_code: str = "idle"
         self._status_message: str = "AI Follow Off"
 
@@ -897,7 +902,7 @@ class WhisperSpeechWorker:
             mono_samples.astype(np.float32, copy=False),
             int(sample_rate),
             WHISPER_SAMPLE_RATE,
-        )
+        ).astype(np.float32, copy=False)
         if resampled.size == 0:
             return
         with self._lock:
@@ -949,6 +954,8 @@ class WhisperSpeechWorker:
     def _load_backend_model(self) -> bool:
         if self._custom_transcribe_fn is not None:
             return True
+        self._cli_use_minimal_flags = False
+        self._consecutive_errors = 0
         try:
             if self._backend_name == "faster-whisper":
                 from faster_whisper import WhisperModel  # type: ignore[import-not-found]
@@ -960,10 +967,32 @@ class WhisperSpeechWorker:
             if self._backend_name == "pywhispercpp":
                 from pywhispercpp.model import Model  # type: ignore[import-not-found]
 
-                self._model_obj = Model(self.model_name, print_realtime=False, print_progress=False)
+                local_ggml = _find_ggml_model_file(self.model_name, storage_dir=self.storage_dir)
+                model_arg = str(local_ggml) if local_ggml is not None else self.model_name
+                self._model_obj = Model(model_arg, print_realtime=False, print_progress=False)
                 return True
             if self._backend_name == "whisper-cli":
-                return bool(self._cli_binary and self._cli_model_path and self._cli_model_path.is_file())
+                if not (self._cli_binary and self._cli_model_path and self._cli_model_path.is_file()):
+                    self._emit_status("error", "whisper-cli binary or GGML model file is missing.")
+                    return False
+                try:
+                    probe = subprocess.run(
+                        [str(self._cli_binary), "-h"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3.0,
+                        check=False,
+                    )
+                    if probe.returncode not in (0, 1) and not (probe.stdout or probe.stderr):
+                        self._emit_status(
+                            "error",
+                            f"whisper-cli failed health check (exit {probe.returncode}).",
+                        )
+                        return False
+                except Exception as exc:
+                    self._emit_status("error", f"whisper-cli cannot run: {exc}")
+                    return False
+                return True
             if self._backend_name == "openai-whisper":
                 import whisper  # type: ignore[import-not-found]
 
@@ -976,12 +1005,13 @@ class WhisperSpeechWorker:
         return False
 
     def _transcribe_buffer(self, audio_16k: np.ndarray, prompt: str) -> str:
+        audio_f32 = np.ascontiguousarray(audio_16k, dtype=np.float32)
         if self._custom_transcribe_fn is not None:
-            return str(self._custom_transcribe_fn(audio_16k, prompt) or "")
+            return str(self._custom_transcribe_fn(audio_f32, prompt) or "")
 
         if self._backend_name == "faster-whisper" and self._model_obj is not None:
             segments, _info = self._model_obj.transcribe(
-                audio_16k,
+                audio_f32,
                 language="en" if self.model_name.endswith(".en") else None,
                 initial_prompt=prompt or None,
                 beam_size=1,
@@ -991,15 +1021,15 @@ class WhisperSpeechWorker:
             return " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", ""))
 
         if self._backend_name == "pywhispercpp" and self._model_obj is not None:
-            segments = self._model_obj.transcribe(audio_16k, initial_prompt=prompt or "")
+            segments = self._model_obj.transcribe(audio_f32, initial_prompt=prompt or "")
             return " ".join(getattr(seg, "text", "").strip() for seg in segments)
 
         if self._backend_name == "whisper-cli" and self._cli_binary and self._cli_model_path:
-            return self._transcribe_via_cli(audio_16k, prompt)
+            return self._transcribe_via_cli(audio_f32, prompt)
 
         if self._backend_name == "openai-whisper" and self._model_obj is not None:
             res = self._model_obj.transcribe(
-                audio_16k,
+                audio_f32,
                 fp16=False,
                 initial_prompt=prompt or None,
                 condition_on_previous_text=False,
@@ -1007,6 +1037,30 @@ class WhisperSpeechWorker:
             return str(res.get("text") or "")
 
         return ""
+
+    def _build_cli_command(
+        self, wav_path: str, prompt: str, minimal: bool = False
+    ) -> List[str]:
+        threads = str(max(2, min(4, os.cpu_count() or 2)))
+        cmd = [
+            str(self._cli_binary),
+            "-m",
+            str(self._cli_model_path),
+            "-f",
+            wav_path,
+            "-nt",
+            "-np",
+            "-t",
+            threads,
+        ]
+        if not minimal:
+            # Fast single-pass greedy decoding (avoids 5x best-of + 6x temperature fallback timeouts on CPU)
+            cmd.extend(["-bs", "1", "-bo", "1", "-nf"])
+            if self.model_name.endswith(".en"):
+                cmd.extend(["-l", "en"])
+        if prompt:
+            cmd.extend(["--prompt", prompt[:240]])
+        return cmd
 
     def _transcribe_via_cli(self, audio_16k: np.ndarray, prompt: str) -> str:
         tmp_path = ""
@@ -1020,30 +1074,33 @@ class WhisperSpeechWorker:
                 wf.setframerate(WHISPER_SAMPLE_RATE)
                 wf.writeframes(pcm16.tobytes())
 
-            cmd = [
-                str(self._cli_binary),
-                "-m",
-                str(self._cli_model_path),
-                "-f",
-                tmp_path,
-                "-nt",
-                "-np",
-                "-t",
-                "2",
-            ]
-            if prompt:
-                cmd.extend(["--prompt", prompt[:240]])
+            cmd = self._build_cli_command(
+                tmp_path, prompt, minimal=self._cli_use_minimal_flags
+            )
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=4.0,
+                timeout=self._cli_timeout_sec,
                 check=False,
             )
+            if proc.returncode != 0 and not self._cli_use_minimal_flags:
+                err_l = (proc.stderr or "").lower()
+                if any(tok in err_l for tok in ("unknown", "invalid", "unrecognized", "option", "argument")):
+                    self._cli_use_minimal_flags = True
+                    cmd = self._build_cli_command(tmp_path, prompt, minimal=True)
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=self._cli_timeout_sec,
+                        check=False,
+                    )
+            if proc.returncode != 0:
+                err_excerpt = (proc.stderr or proc.stdout or "").strip().splitlines()
+                detail = err_excerpt[-1][:180] if err_excerpt else f"exit code {proc.returncode}"
+                raise RuntimeError(f"whisper-cli failed ({proc.returncode}): {detail}")
             return (proc.stdout or "").strip()
-        except Exception as exc:
-            logger.debug("whisper-cli invocation failed: %s", exc)
-            return ""
         finally:
             if tmp_path:
                 try:
@@ -1074,20 +1131,38 @@ class WhisperSpeechWorker:
                     audio_window = audio_window[-self._max_buf_samples :]
                 self._new_samples_since_infer = 0
 
-            # Simple energy VAD to avoid burning CPU on silence
+            # Studio-friendly energy VAD (~-52 dBFS RMS / -36 dBFS peak)
             rms = float(np.sqrt(np.mean(audio_window * audio_window)))
-            if rms < 0.008:
+            peak = float(np.max(np.abs(audio_window)))
+            if rms < 0.0025 and peak < 0.015:
                 continue
+
+            # Auto-gain normalize the STT copy only so quiet studio mics with 24-bit headroom
+            # are clearly transcribed by Whisper without triggering [BLANK_AUDIO]
+            if 0.0 < peak < 0.5:
+                gain = min(12.0, 0.7 / peak)
+                audio_stt = np.clip(audio_window * gain, -1.0, 1.0).astype(
+                    np.float32, copy=False
+                )
+            else:
+                audio_stt = np.ascontiguousarray(audio_window, dtype=np.float32)
 
             prompt = self.tracker.get_lookahead_prompt()
             if not prompt:
                 continue
 
             try:
-                transcript = self._transcribe_buffer(audio_window, prompt)
+                transcript = self._transcribe_buffer(audio_stt, prompt)
             except Exception as exc:
-                logger.debug("Whisper transcription error: %s", exc)
+                self._consecutive_errors += 1
+                logger.warning("Whisper transcription error (%s): %s", self._backend_name, exc)
+                if self._consecutive_errors >= 2:
+                    self._emit_status("error", f"Whisper STT error: {exc}")
                 continue
+
+            if self._consecutive_errors > 0 or self._status_code == "error":
+                self._consecutive_errors = 0
+                self._emit_status("listening", f"AI Listening ({self._backend_name})")
 
             if not transcript:
                 continue

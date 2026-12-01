@@ -6,7 +6,7 @@ import logging
 import time
 from typing import Callable, Optional
 
-from PyQt6.QtCore import QEvent, QObject, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -661,12 +661,17 @@ class PrompterDialog(QDialog):
             return
         guide_y = int(self.script_view.viewport().height() * 0.28)
         delta = rect.top() - guide_y
+        if abs(delta) <= 2:
+            return
         target = max(0, min(sb.maximum(), sb.value() + delta))
-        if instant or abs(delta) > 220:
+        if instant or abs(delta) > 180:
             sb.setValue(target)
         else:
-            # Smooth step toward reading guide
-            sb.setValue(sb.value() + int(round(delta * 0.45)))
+            # Smooth but decisive step toward reading guide
+            step = int(round(delta * 0.70))
+            if step == 0:
+                step = 1 if delta > 0 else -1
+            sb.setValue(max(0, min(sb.maximum(), sb.value() + step)))
 
     # ------------------------------------------------------------------
     # Font Size, Direct Navigation & Autoscroll Controls
@@ -739,11 +744,26 @@ class PrompterDialog(QDialog):
             self.btn_ai_toggle.setText("○ AI Follow: OFF")
             self.btn_ai_toggle.setStyleSheet(self._ribbon_btn_style("default"))
 
+    def _sync_tracker_to_reading_guide(self) -> None:
+        """Keep AI lookahead anchored to the visible reading guide after manual scrolling."""
+        if self._is_editing_local or self.tracker.total_tokens <= 0:
+            return
+        vp = self.script_view.viewport()
+        if vp is None or vp.height() <= 0:
+            return
+        guide_y = max(4, int(vp.height() * 0.28))
+        guide_x = min(48, max(8, vp.width() // 8))
+        cur = self.script_view.cursorForPosition(QPoint(guide_x, guide_y))
+        self.tracker.set_cursor_by_char_offset(int(cur.position()))
+        self._apply_script_decorations()
+
     def scroll_direct_by(self, pixels: int) -> None:
         sb = self.script_view.verticalScrollBar()
         if sb is None:
             return
         sb.setValue(max(0, min(sb.maximum(), sb.value() + int(pixels))))
+        if self._ai_enabled:
+            self._sync_tracker_to_reading_guide()
 
     def scroll_to_top(self) -> None:
         self._autoscroll_running = False
@@ -799,20 +819,33 @@ class PrompterDialog(QDialog):
             getattr(s, "prompter_lookahead_words", DEFAULT_LOOKAHEAD_WORDS) or DEFAULT_LOOKAHEAD_WORDS
         )
         self.tracker.lookahead_words = self._lookahead_words
-        self.whisper_worker.model_name = str(
-            getattr(s, "prompter_whisper_model", "tiny.en") or "tiny.en"
+        new_model = str(getattr(s, "prompter_whisper_model", "tiny.en") or "tiny.en")
+        new_bin = str(getattr(s, "prompter_whisper_binary", "") or "")
+        worker_config_changed = (
+            new_model != self.whisper_worker.model_name
+            or new_bin != self.whisper_worker.custom_binary
         )
-        self.whisper_worker.custom_binary = str(
-            getattr(s, "prompter_whisper_binary", "") or ""
-        )
+        self.whisper_worker.model_name = new_model
+        self.whisper_worker.custom_binary = new_bin
         want_ai = bool(getattr(s, "prompter_ai_enabled", False))
-        if want_ai != self._ai_enabled:
-            self._ai_enabled = want_ai
-            if want_ai:
+        if want_ai:
+            needs_restart = (
+                want_ai != self._ai_enabled
+                or worker_config_changed
+                or not self.whisper_worker.is_running
+            )
+            self._ai_enabled = True
+            if needs_restart:
+                if self.whisper_worker.is_running:
+                    self.whisper_worker.stop()
                 self._start_ai_worker()
-            else:
+        else:
+            if self._ai_enabled or self.whisper_worker.is_running:
+                self._ai_enabled = False
                 self.whisper_worker.stop()
-        self.lbl_ai_status.setText(f"LA: {self._lookahead_words}w")
+        code, msg = self.whisper_worker.status
+        self._on_ai_status_changed(code, msg)
+        self._apply_script_decorations()
         self._update_mode_controls()
 
     def _start_ai_worker(self) -> None:
@@ -849,7 +882,11 @@ class PrompterDialog(QDialog):
         if code == "listening":
             self.lbl_ai_status.setText(f"● AI Ready ({short})")
             self.lbl_ai_status.setStyleSheet("border: none; color: #7EE787; font-size: 11px; font-weight: 700;")
-        elif code in ("unavailable", "error"):
+        elif code == "error":
+            self.lbl_ai_status.setText(f"⚠ AI Error ({short})")
+            self.lbl_ai_status.setToolTip(message)
+            self.lbl_ai_status.setStyleSheet("border: none; color: #FFA198; font-size: 11px; font-weight: 700;")
+        elif code == "unavailable":
             self.lbl_ai_status.setText(f"⚠ AI Unavailable ({short})")
             self.lbl_ai_status.setToolTip(message)
             self.lbl_ai_status.setStyleSheet("border: none; color: #F2CC60; font-size: 11px; font-weight: 700;")
