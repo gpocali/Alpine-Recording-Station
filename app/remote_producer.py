@@ -46,10 +46,36 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 import numpy as np
 
 from app.audio_engine import AudioEngine, linear_to_dbfs, resample_mono_signal
-from app.config_manager import MAX_PROJECT_NAME_LENGTH, ConfigManager, sanitize_project_name
-from app.network_info import get_lan_ip_addresses
-from app.prompter_engine import sanitize_script_html
+from app.config_manager import (
+    AUTO_PAUSE_SESSION_TIMEOUT_OPTIONS,
+    CLOCK_DATE_FORMAT_OPTIONS,
+    CLOCK_TIME_FORMAT_OPTIONS,
+    MAX_PROJECT_NAME_LENGTH,
+    MUTE_AUTO_PAUSE_TIMEOUT_OPTIONS,
+    TALKBACK_TONE_DURATION_OPTIONS,
+    TALKBACK_TONE_FREQ_OPTIONS,
+    ConfigManager,
+    sanitize_project_name,
+)
+from app.network_info import get_lan_ip_addresses, get_primary_ip_display
+from app.prompter_engine import (
+    DEFAULT_AUTOSCROLL_SPEED,
+    DEFAULT_LOOKAHEAD_WORDS,
+    DEFAULT_PROMPTER_FONT_SIZE,
+    MAX_AUTOSCROLL_SPEED,
+    MAX_LOOKAHEAD_WORDS,
+    MAX_PROMPTER_FONT_SIZE,
+    MIN_AUTOSCROLL_SPEED,
+    MIN_LOOKAHEAD_WORDS,
+    MIN_PROMPTER_FONT_SIZE,
+    WHISPER_MODEL_OPTIONS,
+    detect_vulkan_gpu,
+    detect_whisper_backend,
+    install_whisper_all,
+    sanitize_script_html,
+)
 from app.qr_code import encode_qr_matrix, qr_matrix_to_svg
+from app.samba_manager import SambaManager
 from app.session_cli import SessionControlServer, build_session_urls, resolve_runtime_dir
 from app.ssl_manager import CertificateInfo, SslCertificateManager
 from app.web_auth import WebUserAccount, WebUserManager
@@ -449,6 +475,10 @@ class AuthPrincipal:
     def is_local(self) -> bool:
         return self.kind == "local"
 
+    @property
+    def is_admin(self) -> bool:
+        return self.kind == "local" and self.role == "admin"
+
 
 class WebSocketConnection:
     """Minimal, thread-safe RFC 6455 WebSocket connection wrapper."""
@@ -676,6 +706,8 @@ class RemoteProducerServer:
         status_provider: Optional[Callable[[], Dict[str, Any]]] = None,
         on_project_name_changed: Optional[Callable[[str], None]] = None,
         on_script_updated: Optional[Callable[[str, str], None]] = None,
+        on_settings_changed: Optional[Callable[[], None]] = None,
+        samba_manager: Optional[SambaManager] = None,
         web_user_manager: Optional[WebUserManager] = None,
         host: str = "0.0.0.0",
         port: Optional[int] = None,
@@ -691,11 +723,22 @@ class RemoteProducerServer:
         self.status_provider = status_provider
         self.on_project_name_changed = on_project_name_changed
         self.on_script_updated = on_script_updated
+        self.on_settings_changed = on_settings_changed
+        self.samba_manager = samba_manager or SambaManager(config_manager=config_manager)
         self.web_user_manager = web_user_manager or WebUserManager(
             etc_config_dir=config_manager.etc_config_dir,
             storage_dir=config_manager.storage_dir,
             on_persist_lbu=config_manager.trigger_lbu_commit_async,
         )
+        self._whisper_lock = threading.Lock()
+        self._whisper_cancel_event = threading.Event()
+        self._whisper_install_state: Dict[str, Any] = {
+            "installing": False,
+            "progress": 0,
+            "status": "",
+            "ok": None,
+            "model": "",
+        }
         self.host = host
         self._configured_port = (
             port if port is not None else int(getattr(config_manager.settings, "remote_producer_port", 8443))
@@ -1709,6 +1752,297 @@ class RemoteProducerServer:
     ) -> bool:
         return self._authenticate_request(handler, query_params) is not None
 
+    def _require_admin(
+        self, handler: BaseHTTPRequestHandler, query_params: Dict[str, List[str]]
+    ) -> Optional[AuthPrincipal]:
+        principal = self._authenticate_request(handler, query_params)
+        if principal is None:
+            self._send_json(
+                handler,
+                HTTPStatus.UNAUTHORIZED,
+                {"ok": False, "error": "Authentication required"},
+            )
+            return None
+        if not principal.is_admin:
+            self._send_json(
+                handler,
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Administrator local account login required."},
+            )
+            return None
+        return principal
+
+    def _notify_settings_changed(self) -> None:
+        if self.on_settings_changed is not None:
+            try:
+                self.on_settings_changed()
+            except Exception as exc:
+                logger.warning("on_settings_changed callback failed: %s", exc)
+        self.broadcast_state_snapshot()
+        self._control_server.sync_state()
+
+    def _disconnect_local_user_clients(self, username: str) -> None:
+        key = (username or "").strip().lower()
+        if not key:
+            return
+        with self._clients_lock:
+            to_drop = [
+                c
+                for c in self._clients.values()
+                if c.auth_kind == "local" and (c.username or "").strip().lower() == key
+            ]
+            for c in to_drop:
+                self._clients.pop(c.client_id, None)
+        for client in to_drop:
+            client.close()
+        if to_drop:
+            self._recompute_remote_talkback_state()
+
+    def _schedule_ssl_reload(self) -> None:
+        def _do_reload() -> None:
+            try:
+                self.reload_ssl_certificates()
+            except Exception as exc:
+                logger.warning("Deferred SSL reload failed: %s", exc)
+
+        timer = threading.Timer(0.25, _do_reload)
+        timer.daemon = True
+        timer.start()
+
+    def _schedule_port_restart(self, new_port: int) -> None:
+        def _do_restart() -> None:
+            try:
+                if self.is_running:
+                    self.stop()
+                    self.start(port=int(new_port))
+            except Exception as exc:
+                logger.warning("Deferred port restart failed: %s", exc)
+
+        timer = threading.Timer(0.25, _do_restart)
+        timer.daemon = True
+        timer.start()
+
+    def _build_whisper_status_payload(self, model_name: Optional[str] = None) -> Dict[str, Any]:
+        s = self.config_manager.settings
+        target_model = str(
+            model_name
+            or getattr(s, "prompter_whisper_model", "tiny.en")
+            or "tiny.en"
+        ).strip()
+        backend_info = detect_whisper_backend(
+            model_name=target_model,
+            custom_binary=str(getattr(s, "prompter_whisper_binary", "") or ""),
+            storage_dir=self.config_manager.storage_dir,
+        )
+        vk_info = detect_vulkan_gpu()
+        with self._whisper_lock:
+            install_state = dict(self._whisper_install_state)
+        return {
+            "model": target_model,
+            "backend": backend_info,
+            "vulkan": vk_info,
+            "install": install_state,
+        }
+
+    def _start_whisper_install(self, model_name: str) -> Tuple[bool, str]:
+        target_model = str(model_name or "tiny.en").strip() or "tiny.en"
+        valid_models = {k for k, _ in WHISPER_MODEL_OPTIONS}
+        if target_model not in valid_models:
+            return (False, f"Unsupported Whisper model: {target_model}")
+
+        with self._whisper_lock:
+            if self._whisper_install_state.get("installing"):
+                return (False, "Whisper AI installation is already in progress.")
+            self._whisper_cancel_event.clear()
+            self._whisper_install_state = {
+                "installing": True,
+                "progress": 0,
+                "status": f"Starting Whisper AI installation ({target_model})...",
+                "ok": None,
+                "model": target_model,
+            }
+
+        custom_bin = str(getattr(self.config_manager.settings, "prompter_whisper_binary", "") or "")
+        storage_dir = self.config_manager.storage_dir
+
+        def _on_progress(pct: int, txt: str) -> None:
+            with self._whisper_lock:
+                self._whisper_install_state["progress"] = max(0, min(100, int(pct)))
+                self._whisper_install_state["status"] = str(txt)
+
+        def _worker() -> None:
+            try:
+                ok, msg = install_whisper_all(
+                    model_name=target_model,
+                    storage_dir=storage_dir,
+                    custom_binary=custom_bin,
+                    on_progress=_on_progress,
+                    cancel_event=self._whisper_cancel_event,
+                )
+            except Exception as exc:
+                ok, msg = False, f"Whisper installation error: {exc}"
+            with self._whisper_lock:
+                self._whisper_install_state["installing"] = False
+                self._whisper_install_state["ok"] = bool(ok)
+                self._whisper_install_state["status"] = str(msg)
+                if ok:
+                    self._whisper_install_state["progress"] = 100
+
+        threading.Thread(target=_worker, daemon=True, name="WhisperInstallerWebAdmin").start()
+        return (True, f"Started Whisper AI installation for '{target_model}'.")
+
+    def _cancel_whisper_install(self) -> Tuple[bool, str]:
+        with self._whisper_lock:
+            if not self._whisper_install_state.get("installing"):
+                return (False, "No Whisper installation is currently running.")
+            self._whisper_cancel_event.set()
+            self._whisper_install_state["status"] = "Cancelling Whisper installation..."
+        return (True, "Cancellation requested.")
+
+    def _build_ssl_summary_dict(self) -> Dict[str, Any]:
+        info = self.certificate_info
+        s = self.config_manager.settings
+        return {
+            "valid": bool(info.valid),
+            "mode": str(info.mode or "self-signed"),
+            "subject": str(info.subject or "CN=Alpine-Recording-Station"),
+            "san_entries": list(info.san_entries or []),
+            "not_after": str(info.not_after or ""),
+            "fingerprint_sha256": str(info.fingerprint_sha256 or ""),
+            "error": str(info.error or ""),
+            "ssl_cert_path": str(getattr(s, "ssl_cert_path", "") or ""),
+            "ssl_key_path": str(getattr(s, "ssl_key_path", "") or ""),
+        }
+
+    def _build_storage_dict(
+        self,
+        sample_rate: Optional[int] = None,
+        bit_depth: Optional[int] = None,
+        channels: Optional[int] = None,
+        studio_mode: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        s = self.config_manager.settings
+        sr = int(sample_rate if sample_rate is not None else (s.sample_rate or 48000))
+        bd = int(bit_depth if bit_depth is not None else (s.bit_depth or 24))
+        sm = bool(studio_mode if studio_mode is not None else s.studio_mode)
+        ch = 2 if sm else int(channels if channels is not None else (s.channels or 1))
+        st = self.config_manager.get_storage_status(
+            sample_rate=sr,
+            bit_depth=bd,
+            channels=ch,
+            studio_mode=sm,
+        )
+        return {
+            "available": bool(st.available),
+            "storage_path": str(st.storage_path),
+            "used_percent": round(float(st.used_percent), 1),
+            "free_bytes": int(st.free_bytes),
+            "total_bytes": int(st.total_bytes),
+            "formatted_free": str(st.formatted_free),
+            "formatted_total": str(st.formatted_total),
+            "mb_per_minute": round(float(st.mb_per_minute), 1),
+            "formatted_remaining": str(st.formatted_remaining),
+            "level": str(st.level),
+        }
+
+    def _build_admin_settings_payload(self, force_probe: bool = False) -> Dict[str, Any]:
+        s = self.config_manager.settings
+        capture_devs = self.audio_engine.get_capture_devices(force_probe=force_probe)
+        playback_devs = self.audio_engine.get_playback_devices(force_probe=False)
+
+        def _dev_to_dict(d: Any) -> Dict[str, Any]:
+            return {
+                "device_id": str(d.device_id),
+                "display_name": str(d.display_name),
+                "supported_bit_depths": [int(x) for x in sorted(d.supported_bit_depths)],
+                "supported_sample_rates": [int(x) for x in sorted(d.supported_sample_rates)],
+                "max_bit_depth": int(d.max_bit_depth),
+                "max_sample_rate": int(d.max_sample_rate),
+                "max_channels": int(max(1, d.max_channels)),
+            }
+
+        sess_info = self.get_session_info()
+        return {
+            "ok": True,
+            "is_recording": bool(self.audio_engine.is_recording or self.audio_engine.is_record_paused),
+            "network": {
+                "primary_ip_display": get_primary_ip_display(),
+            },
+            "audio_settings": {
+                "input_device": str(s.input_device or ""),
+                "output_device": str(s.output_device or "same"),
+                "sample_rate": int(s.sample_rate or 0),
+                "bit_depth": int(s.bit_depth or 0),
+                "channels": int(s.channels or 1),
+                "input_channel": int(s.input_channel or 0),
+                "studio_mode": bool(s.studio_mode),
+                "talkback_tone_hz": float(s.talkback_tone_hz),
+                "talkback_tone_duration_sec": float(s.talkback_tone_duration_sec),
+                "talkback_release_tone_duration_sec": float(s.talkback_release_tone_duration_sec),
+                "mute_auto_pause_timeout_sec": float(getattr(s, "mute_auto_pause_timeout_sec", 30.0)),
+                "auto_pause_session_timeout_sec": float(getattr(s, "auto_pause_session_timeout_sec", 1800.0)),
+                "on_screen_keyboard": bool(s.on_screen_keyboard),
+                "clock_time_format": str(getattr(s, "clock_time_format", "12h") or "12h"),
+                "clock_date_format": str(getattr(s, "clock_date_format", "YYYY-MM-DD") or "YYYY-MM-DD"),
+                "known_device_defaults": dict(s.known_device_defaults or {}),
+            },
+            "devices": {
+                "capture": [_dev_to_dict(d) for d in capture_devs],
+                "playback": [_dev_to_dict(d) for d in playback_devs],
+            },
+            "options": {
+                "talkback_tone_freqs": [[float(v), lbl] for v, lbl in TALKBACK_TONE_FREQ_OPTIONS],
+                "talkback_tone_durations": [float(v) for v in TALKBACK_TONE_DURATION_OPTIONS],
+                "mute_auto_pause_timeouts": [[float(v), lbl] for v, lbl in MUTE_AUTO_PAUSE_TIMEOUT_OPTIONS],
+                "auto_pause_session_timeouts": [[float(v), lbl] for v, lbl in AUTO_PAUSE_SESSION_TIMEOUT_OPTIONS],
+                "clock_time_formats": [[k, lbl] for k, lbl in CLOCK_TIME_FORMAT_OPTIONS],
+                "clock_date_formats": [[k, lbl] for k, lbl in CLOCK_DATE_FORMAT_OPTIONS],
+                "whisper_models": [[k, lbl] for k, lbl in WHISPER_MODEL_OPTIONS],
+            },
+            "storage": self._build_storage_dict(),
+            "prompter_settings": {
+                "prompter_ai_enabled": bool(getattr(s, "prompter_ai_enabled", False)),
+                "prompter_lookahead_words": int(getattr(s, "prompter_lookahead_words", DEFAULT_LOOKAHEAD_WORDS) or DEFAULT_LOOKAHEAD_WORDS),
+                "prompter_whisper_model": str(getattr(s, "prompter_whisper_model", "tiny.en") or "tiny.en"),
+                "prompter_font_size": int(getattr(s, "prompter_font_size", DEFAULT_PROMPTER_FONT_SIZE) or DEFAULT_PROMPTER_FONT_SIZE),
+                "prompter_scroll_mode": str(getattr(s, "prompter_scroll_mode", "direct") or "direct"),
+                "prompter_autoscroll_speed": float(getattr(s, "prompter_autoscroll_speed", DEFAULT_AUTOSCROLL_SPEED) or DEFAULT_AUTOSCROLL_SPEED),
+                "limits": {
+                    "min_lookahead": int(MIN_LOOKAHEAD_WORDS),
+                    "max_lookahead": int(MAX_LOOKAHEAD_WORDS),
+                    "min_font": int(MIN_PROMPTER_FONT_SIZE),
+                    "max_font": int(MAX_PROMPTER_FONT_SIZE),
+                    "min_speed": float(MIN_AUTOSCROLL_SPEED),
+                    "max_speed": float(MAX_AUTOSCROLL_SPEED),
+                },
+            },
+            "whisper": self._build_whisper_status_payload(),
+            "samba": {
+                "users": self.samba_manager.list_users(),
+                "system_available": bool(self.samba_manager.is_system_samba_available),
+            },
+            "remote_producer": {
+                "port": int(self.port),
+                "configured_port": int(getattr(s, "remote_producer_port", 8443) or 8443),
+                "session_id": sess_info["session_id"],
+                "session_passcode": sess_info["session_passcode"],
+                "session_url": sess_info["session_url"],
+                "login_url": sess_info["login_url"],
+                "hosts": sess_info["hosts"],
+                "primary_host": sess_info["primary_host"],
+                "connected_clients": sess_info["connected_clients"],
+                "send_talent_mic": bool(self.audio_engine.talent_mic_send_enabled),
+                "allow_project_rename": bool(getattr(s, "remote_producer_allow_project_rename", False)),
+                "max_login_attempts": int(getattr(s, "remote_producer_max_login_attempts", 5) or 5),
+                "lockout_window_sec": int(getattr(s, "remote_producer_lockout_window_sec", 300) or 300),
+                "ban_duration_sec": int(getattr(s, "remote_producer_ban_duration_sec", 900) or 900),
+                "trusted_proxies": str(getattr(s, "remote_producer_trusted_proxies", "127.0.0.1,::1") or ""),
+                "banned_ips": sess_info["banned_ips"],
+            },
+            "ssl": self._build_ssl_summary_dict(),
+            "web_users": self.web_user_manager.list_users(),
+        }
+
     def _handle_http_get(self, handler: BaseHTTPRequestHandler) -> None:
         parsed = urllib.parse.urlsplit(handler.path)
         path = parsed.path or "/"
@@ -1829,6 +2163,28 @@ class RemoteProducerServer:
             )
             return
 
+        if path == "/api/admin/settings":
+            if not self._is_same_origin_request(handler):
+                self._send_json(handler, HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin request rejected"})
+                return
+            if self._require_admin(handler, query) is None:
+                return
+            force_probe = (query.get("rescan") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            self._send_json(handler, HTTPStatus.OK, self._build_admin_settings_payload(force_probe=force_probe))
+            return
+
+        if path == "/api/admin/whisper/status":
+            if not self._is_same_origin_request(handler):
+                self._send_json(handler, HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin request rejected"})
+                return
+            if self._require_admin(handler, query) is None:
+                return
+            req_model = (query.get("model") or [""])[0].strip() or None
+            payload = self._build_whisper_status_payload(model_name=req_model)
+            payload["ok"] = True
+            self._send_json(handler, HTTPStatus.OK, payload)
+            return
+
         if path == "/api/qr.svg":
             if not self._is_same_origin_request(handler):
                 self._send_json(handler, HTTPStatus.FORBIDDEN, {"error": "Cross-origin request rejected"})
@@ -1908,6 +2264,7 @@ class RemoteProducerServer:
                 authenticated=authenticated,
                 auth_kind=principal.kind if principal is not None else "",
                 auth_user=principal.username if principal is not None else "",
+                auth_role=principal.role if principal is not None else "",
                 prefill_session=prefill_session if not authenticated else "",
                 prefill_token=clean_prefill_token,
                 initial_error=initial_error,
@@ -2198,6 +2555,494 @@ class RemoteProducerServer:
             )
             return
 
+        if path == "/api/admin/settings/audio":
+            if self._require_admin(handler, query) is None:
+                return
+            if self.audio_engine.is_recording or self.audio_engine.is_record_paused:
+                self._send_json(
+                    handler,
+                    HTTPStatus.CONFLICT,
+                    {"ok": False, "error": "Cannot change audio or recording settings while recording is in progress."},
+                )
+                return
+            data = self._parse_post_json(handler, raw_body)
+            s = self.config_manager.settings
+            try:
+                if "input_device" in data:
+                    s.input_device = str(data.get("input_device") or "").strip()
+                if "output_device" in data:
+                    out_dev = str(data.get("output_device") or "same").strip()
+                    s.output_device = out_dev or "same"
+                if "bit_depth" in data:
+                    bd = int(data["bit_depth"])
+                    if bd not in (16, 24, 32):
+                        raise ValueError("Bit depth must be 16, 24, or 32.")
+                    s.bit_depth = bd
+                if "sample_rate" in data:
+                    sr = int(data["sample_rate"])
+                    if not (8000 <= sr <= 384000):
+                        raise ValueError("Sample rate must be between 8000 and 384000 Hz.")
+                    s.sample_rate = sr
+                if "studio_mode" in data:
+                    s.studio_mode = bool(data["studio_mode"])
+                if s.studio_mode:
+                    s.channels = 2
+                elif "channels" in data:
+                    ch = int(data["channels"])
+                    s.channels = 2 if ch >= 2 else 1
+                if "input_channel" in data:
+                    in_ch = int(data["input_channel"])
+                    if not (0 <= in_ch <= 63):
+                        raise ValueError("Input channel out of range.")
+                    s.input_channel = in_ch
+                if "talkback_tone_hz" in data:
+                    hz = float(data["talkback_tone_hz"])
+                    if not (100.0 <= hz <= 4000.0):
+                        raise ValueError("Talkback tone frequency must be between 100 and 4000 Hz.")
+                    s.talkback_tone_hz = hz
+                if "talkback_tone_duration_sec" in data:
+                    pdur = float(data["talkback_tone_duration_sec"])
+                    if not (0.0 <= pdur <= 5.0):
+                        raise ValueError("Press tone duration must be between 0 and 5 seconds.")
+                    s.talkback_tone_duration_sec = pdur
+                if "talkback_release_tone_duration_sec" in data:
+                    rdur = float(data["talkback_release_tone_duration_sec"])
+                    if not (0.0 <= rdur <= 5.0):
+                        raise ValueError("Release tone duration must be between 0 and 5 seconds.")
+                    s.talkback_release_tone_duration_sec = rdur
+                if "mute_auto_pause_timeout_sec" in data:
+                    mp = float(data["mute_auto_pause_timeout_sec"])
+                    if not (0.0 <= mp <= 3600.0):
+                        raise ValueError("Muted mic auto-pause timeout must be between 0 and 3600 seconds.")
+                    s.mute_auto_pause_timeout_sec = mp
+                if "auto_pause_session_timeout_sec" in data:
+                    ap = float(data["auto_pause_session_timeout_sec"])
+                    if not (0.0 <= ap <= 86400.0):
+                        raise ValueError("Session auto-stop timeout must be between 0 and 86400 seconds.")
+                    s.auto_pause_session_timeout_sec = ap
+                if "on_screen_keyboard" in data:
+                    s.on_screen_keyboard = bool(data["on_screen_keyboard"])
+                if "clock_time_format" in data:
+                    ctf = str(data["clock_time_format"] or "12h").strip().lower()
+                    if ctf not in ("12h", "24h"):
+                        raise ValueError("Clock time format must be '12h' or '24h'.")
+                    s.clock_time_format = ctf
+                if "clock_date_format" in data:
+                    cdf = str(data["clock_date_format"] or "YYYY-MM-DD").strip()
+                    valid_dfmts = {k for k, _ in CLOCK_DATE_FORMAT_OPTIONS}
+                    if cdf not in valid_dfmts:
+                        raise ValueError("Unsupported clock date format.")
+                    s.clock_date_format = cdf
+            except (TypeError, ValueError) as exc:
+                self._send_json(handler, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if s.input_device:
+                s.known_device_defaults[s.input_device] = {
+                    "bit_depth": int(s.bit_depth),
+                    "sample_rate": int(s.sample_rate),
+                }
+            self.config_manager.save(commit_lbu=True)
+            self._notify_settings_changed()
+            self._send_json(
+                handler,
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "message": "Audio and recording settings saved and applied.",
+                    "storage": self._build_storage_dict(),
+                },
+            )
+            return
+
+        if path == "/api/admin/settings/prompter":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            s = self.config_manager.settings
+            try:
+                if "prompter_ai_enabled" in data:
+                    s.prompter_ai_enabled = bool(data["prompter_ai_enabled"])
+                if "prompter_lookahead_words" in data:
+                    lw = int(data["prompter_lookahead_words"])
+                    s.prompter_lookahead_words = max(MIN_LOOKAHEAD_WORDS, min(MAX_LOOKAHEAD_WORDS, lw))
+                if "prompter_whisper_model" in data:
+                    wm = str(data["prompter_whisper_model"] or "tiny.en").strip()
+                    valid_models = {k for k, _ in WHISPER_MODEL_OPTIONS}
+                    if wm not in valid_models:
+                        raise ValueError(f"Unsupported Whisper model: {wm}")
+                    s.prompter_whisper_model = wm
+                if "prompter_font_size" in data:
+                    fs = int(data["prompter_font_size"])
+                    s.prompter_font_size = max(MIN_PROMPTER_FONT_SIZE, min(MAX_PROMPTER_FONT_SIZE, fs))
+                if "prompter_scroll_mode" in data:
+                    sm = str(data["prompter_scroll_mode"] or "direct").strip().lower()
+                    if sm not in ("direct", "autoscroll"):
+                        raise ValueError("Scroll mode must be 'direct' or 'autoscroll'.")
+                    s.prompter_scroll_mode = sm
+                if "prompter_autoscroll_speed" in data:
+                    spd = float(data["prompter_autoscroll_speed"])
+                    s.prompter_autoscroll_speed = max(
+                        float(MIN_AUTOSCROLL_SPEED),
+                        min(float(MAX_AUTOSCROLL_SPEED), spd),
+                    )
+            except (TypeError, ValueError) as exc:
+                self._send_json(handler, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            self.config_manager.save(commit_lbu=True)
+            self._notify_settings_changed()
+            self._send_json(
+                handler,
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "message": "Prompter and Whisper AI settings saved.",
+                    "whisper": self._build_whisper_status_payload(),
+                },
+            )
+            return
+
+        if path == "/api/admin/whisper/install":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            model_name = str(
+                data.get("model")
+                or getattr(self.config_manager.settings, "prompter_whisper_model", "tiny.en")
+                or "tiny.en"
+            ).strip()
+            ok, msg = self._start_whisper_install(model_name)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "whisper": self._build_whisper_status_payload(model_name=model_name),
+                },
+            )
+            return
+
+        if path == "/api/admin/whisper/cancel":
+            if self._require_admin(handler, query) is None:
+                return
+            ok, msg = self._cancel_whisper_install()
+            self._send_json(
+                handler,
+                HTTPStatus.OK,
+                {"ok": ok, "message": msg, "whisper": self._build_whisper_status_payload()},
+            )
+            return
+
+        if path == "/api/admin/samba/add":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            uname = str(data.get("username") or "").strip()
+            pw = str(data.get("password") or "")
+            ok, msg = self.samba_manager.add_user(uname, pw)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "users": self.samba_manager.list_users(),
+                },
+            )
+            return
+
+        if path == "/api/admin/samba/password":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            uname = str(data.get("username") or "").strip()
+            pw = str(data.get("password") or "")
+            ok, msg = self.samba_manager.change_password(uname, pw)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "users": self.samba_manager.list_users(),
+                },
+            )
+            return
+
+        if path == "/api/admin/samba/remove":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            uname = str(data.get("username") or "").strip()
+            ok, msg = self.samba_manager.remove_user(uname)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "users": self.samba_manager.list_users(),
+                },
+            )
+            return
+
+        if path == "/api/admin/remote/settings":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            s = self.config_manager.settings
+            port_changed = False
+            new_port = int(self.port)
+            try:
+                if "send_talent_mic" in data:
+                    val = bool(data["send_talent_mic"])
+                    self.audio_engine.set_talent_mic_send_enabled(val)
+                    s.remote_producer_send_talent_mic = val
+                if "allow_project_rename" in data:
+                    s.remote_producer_allow_project_rename = bool(data["allow_project_rename"])
+                if "max_login_attempts" in data:
+                    ma = int(data["max_login_attempts"])
+                    if not (1 <= ma <= 20):
+                        raise ValueError("Max login attempts must be between 1 and 20.")
+                    s.remote_producer_max_login_attempts = ma
+                if "ban_minutes" in data:
+                    bm = int(data["ban_minutes"])
+                    if not (1 <= bm <= 1440):
+                        raise ValueError("Ban duration must be between 1 and 1440 minutes.")
+                    s.remote_producer_ban_duration_sec = bm * 60
+                elif "ban_duration_sec" in data:
+                    bs = int(data["ban_duration_sec"])
+                    if not (60 <= bs <= 86400):
+                        raise ValueError("Ban duration must be between 60 and 86400 seconds.")
+                    s.remote_producer_ban_duration_sec = bs
+                if "trusted_proxies" in data:
+                    s.remote_producer_trusted_proxies = str(data["trusted_proxies"] or "").strip()
+                if "port" in data:
+                    req_port = int(data["port"])
+                    if not (1024 <= req_port <= 65535):
+                        raise ValueError("Server port must be between 1024 and 65535.")
+                    if req_port != int(s.remote_producer_port or 8443):
+                        s.remote_producer_port = req_port
+                        port_changed = True
+                        new_port = req_port
+            except (TypeError, ValueError) as exc:
+                self._send_json(handler, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            self.config_manager.save(commit_lbu=True)
+            self.reload_security_settings()
+            self._notify_settings_changed()
+            msg = "Remote Producer privacy and security settings saved."
+            if port_changed:
+                msg = f"Settings saved. HTTPS server restarting on port {new_port}..."
+            self._send_json(
+                handler,
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "message": msg,
+                    "port_changed": port_changed,
+                    "port": new_port,
+                },
+            )
+            if port_changed:
+                self._schedule_port_restart(new_port)
+            return
+
+        if path == "/api/admin/remote/rotate":
+            if self._require_admin(handler, query) is None:
+                return
+            self.rotate_session()
+            info = self.get_session_info()
+            self._send_json(
+                handler,
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "message": f"Session rotated to {info['session_id']}. Prior guest tokens revoked.",
+                    "session_id": info["session_id"],
+                    "session_passcode": info["session_passcode"],
+                    "session_url": info["session_url"],
+                    "login_url": info["login_url"],
+                },
+            )
+            return
+
+        if path == "/api/admin/remote/unban":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            target_ip = str(data.get("ip") or "").strip() or None
+            cleared = self.clear_login_bans(target_ip)
+            self._send_json(
+                handler,
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "cleared": int(cleared),
+                    "message": f"Cleared {cleared} active Fail2Ban IP lockout(s)." if cleared else "No active IP lockouts to clear.",
+                    "banned_ips": self.rate_limiter.get_banned_summary(),
+                },
+            )
+            return
+
+        if path == "/api/admin/ssl/import":
+            if self._require_admin(handler, query) is None:
+                return
+            ok, msg = self.ssl_manager.import_from_drop_dir()
+            if ok:
+                self.config_manager.settings.ssl_cert_path = ""
+                self.config_manager.settings.ssl_key_path = ""
+                self.config_manager.save(commit_lbu=True)
+                self._cert_info = self.ssl_manager.get_certificate_info(None, None)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "ssl": self._build_ssl_summary_dict(),
+                },
+            )
+            if ok:
+                self._schedule_ssl_reload()
+            return
+
+        if path == "/api/admin/ssl/regenerate":
+            if self._require_admin(handler, query) is None:
+                return
+            ok, msg = self.ssl_manager.ensure_certificates(force_regenerate=True)
+            if ok:
+                self.config_manager.settings.ssl_cert_path = ""
+                self.config_manager.settings.ssl_key_path = ""
+                self.config_manager.save(commit_lbu=True)
+                self._cert_info = self.ssl_manager.get_certificate_info(None, None)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "ssl": self._build_ssl_summary_dict(),
+                },
+            )
+            if ok:
+                self._schedule_ssl_reload()
+            return
+
+        if path == "/api/admin/ssl/custom":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            cpath = str(data.get("cert_path") or "").strip()
+            kpath = str(data.get("key_path") or "").strip()
+            if not cpath or not kpath:
+                self._send_json(
+                    handler,
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "Enter both a certificate path and private key path."},
+                )
+                return
+            ok, msg = self.ssl_manager.install_custom_certificate(Path(cpath), Path(kpath))
+            if ok:
+                self.config_manager.settings.ssl_cert_path = ""
+                self.config_manager.settings.ssl_key_path = ""
+                self.config_manager.save(commit_lbu=True)
+                self._cert_info = self.ssl_manager.get_certificate_info(None, None)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "ssl": self._build_ssl_summary_dict(),
+                },
+            )
+            if ok:
+                self._schedule_ssl_reload()
+            return
+
+        if path == "/api/admin/web-users/add":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            uname = str(data.get("username") or "").strip()
+            pw = str(data.get("password") or "")
+            role = str(data.get("role") or "admin").strip().lower()
+            ok, msg = self.web_user_manager.add_user(uname, pw, role=role)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "users": self.web_user_manager.list_users(),
+                },
+            )
+            return
+
+        if path == "/api/admin/web-users/password":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            uname = str(data.get("username") or "").strip()
+            pw = str(data.get("password") or "")
+            ok, msg = self.web_user_manager.change_password(uname, pw)
+            if ok:
+                self._disconnect_local_user_clients(uname)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "users": self.web_user_manager.list_users(),
+                },
+            )
+            return
+
+        if path == "/api/admin/web-users/remove":
+            principal = self._require_admin(handler, query)
+            if principal is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            uname = str(data.get("username") or "").strip()
+            existing = self.web_user_manager.get_user(uname)
+            if existing is not None and existing.role == "admin":
+                admin_count = sum(1 for u in self.web_user_manager.list_users() if u.get("role") == "admin")
+                if admin_count <= 1:
+                    self._send_json(
+                        handler,
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "Cannot remove the last remaining administrator account."},
+                    )
+                    return
+            ok, msg = self.web_user_manager.remove_user(uname)
+            if ok:
+                self._disconnect_local_user_clients(uname)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "users": self.web_user_manager.list_users(),
+                },
+            )
+            return
+
         self._send_json(handler, HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def _send_json(
@@ -2393,6 +3238,7 @@ class RemoteProducerServer:
         authenticated: bool,
         auth_kind: str = "",
         auth_user: str = "",
+        auth_role: str = "",
         prefill_session: str = "",
         prefill_token: str = "",
         initial_error: str = "",
@@ -2409,6 +3255,7 @@ class RemoteProducerServer:
         safe_js_project = json.dumps(project_name if authenticated else "").replace("</", "<\\/")
         safe_js_auth_kind = json.dumps(auth_kind if authenticated else "").replace("</", "<\\/")
         safe_js_auth_user = json.dumps(auth_user if authenticated else "").replace("</", "<\\/")
+        safe_js_auth_role = json.dumps(auth_role if authenticated else "").replace("</", "<\\/")
         safe_js_initial_error = json.dumps(initial_error or "").replace("</", "<\\/")
         safe_js_retry_after = max(0, int(initial_retry_after or 0))
 
@@ -3044,6 +3891,289 @@ input[type="range"].brand-slider {{
   padding: 6px 10px;
   font-size: 13px;
 }}
+/* Admin Settings Menus */
+.sub-nav-tabs {{
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}}
+.sub-tab-btn {{
+  background: #161B22;
+  border: 1px solid #30363D;
+  color: #8B949E;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}}
+.sub-tab-btn:hover {{
+  color: #E6EDF3;
+  border-color: #58A6FF;
+}}
+.sub-tab-btn.active {{
+  background: #1B2738;
+  border-color: #58A6FF;
+  color: #79C0FF;
+}}
+.settings-form-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px 16px;
+}}
+.settings-field {{
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}}
+.settings-field label {{
+  font-size: 12px;
+  font-weight: 700;
+  color: #C9D1D9;
+}}
+.settings-field .select-input,
+.settings-field .text-input {{
+  width: 100%;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-family: inherit;
+}}
+.settings-field .mono-input {{
+  font-family: "DejaVu Sans Mono", monospace;
+}}
+.settings-inline-pair {{
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}}
+.settings-split {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+  margin-top: 10px;
+}}
+.settings-subcard {{
+  background: #0D1014;
+  border: 1px solid #262C36;
+  border-radius: 8px;
+  padding: 14px;
+}}
+.settings-subcard h3 {{
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #79C0FF;
+  text-transform: uppercase;
+  letter-spacing: 0.7px;
+}}
+.info-box {{
+  background: #0D1014;
+  border: 1px solid #262C36;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: #8B949E;
+  line-height: 1.45;
+  margin-top: 12px;
+}}
+.info-box.info-ok {{
+  background: #0F2D1E;
+  border-color: #2EA043;
+  color: #7EE787;
+}}
+.info-box.info-warn {{
+  background: #19150B;
+  border-color: #D29922;
+  color: #F2CC60;
+}}
+.info-box.info-err {{
+  background: #240D11;
+  border-color: #F85149;
+  color: #FFA198;
+}}
+.info-box.info-blue {{
+  background: #0E1B2B;
+  border-color: #388BFD;
+  color: #79C0FF;
+}}
+.settings-actions {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #21262D;
+}}
+.settings-btn-group {{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}}
+.btn-success {{
+  background: #238636;
+  border: 1px solid #2EA043;
+  color: #FFFFFF;
+  border-radius: 6px;
+  padding: 8px 14px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}}
+.btn-success:hover {{
+  background: #2EA043;
+}}
+.btn-success:disabled {{
+  opacity: 0.45;
+  cursor: not-allowed;
+}}
+.btn-danger {{
+  background: #8E1523;
+  border: 1px solid #F85149;
+  color: #FFFFFF;
+  border-radius: 6px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}}
+.btn-danger:hover {{
+  background: #B62324;
+}}
+.btn-danger:disabled {{
+  opacity: 0.45;
+  cursor: not-allowed;
+}}
+.settings-feedback {{
+  font-size: 12px;
+  font-weight: 600;
+  margin-top: 10px;
+  display: none;
+}}
+.user-list {{
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #262C36;
+  border-radius: 6px;
+  background: #111418;
+  max-height: 240px;
+  overflow-y: auto;
+}}
+.user-list-item {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid #21262D;
+  cursor: pointer;
+  font-size: 13px;
+}}
+.user-list-item:last-child {{
+  border-bottom: none;
+}}
+.user-list-item:hover {{
+  background: #1B2738;
+}}
+.user-list-item.selected {{
+  background: #1F3554;
+  color: #F0F6FC;
+}}
+.user-list-empty {{
+  padding: 14px 10px;
+  font-size: 12px;
+  color: #6E7681;
+  text-align: center;
+}}
+.progress-track {{
+  width: 100%;
+  height: 10px;
+  background: #0D1014;
+  border: 1px solid #30363D;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 10px;
+  display: none;
+}}
+.progress-fill {{
+  height: 100%;
+  width: 0%;
+  background: #2EA043;
+  transition: width 0.2s ease;
+}}
+.qr-session-row {{
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}}
+.qr-preview-box {{
+  background: #FFFFFF;
+  padding: 8px;
+  border-radius: 8px;
+  width: 168px;
+  height: 168px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}}
+.qr-preview-box img {{
+  width: 100%;
+  height: 100%;
+  display: block;
+}}
+.session-cred-pin {{
+  font-family: "DejaVu Sans Mono", monospace;
+  font-size: 18px;
+  font-weight: 700;
+  color: #7EE787;
+  background: #111418;
+  border: 1px solid #2EA043;
+  border-radius: 6px;
+  padding: 6px 12px;
+  display: inline-block;
+}}
+.mono-pre {{
+  font-family: "DejaVu Sans Mono", monospace;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+}}
+dialog.confirm-dialog {{
+  background: #161B22;
+  color: #E6EDF3;
+  border: 1px solid #30363D;
+  border-radius: 10px;
+  padding: 20px 22px;
+  max-width: 420px;
+  width: calc(100% - 32px);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+}}
+dialog.confirm-dialog::backdrop {{
+  background: rgba(0, 0, 0, 0.65);
+}}
+dialog.confirm-dialog h3 {{
+  margin: 0 0 8px;
+  font-size: 15px;
+  color: #F0F6FC;
+}}
+dialog.confirm-dialog p {{
+  margin: 0 0 16px;
+  font-size: 13px;
+  color: #C9D1D9;
+  line-height: 1.45;
+}}
+.dialog-actions {{
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}}
 </style>
 </head>
 <body>
@@ -3127,6 +4257,7 @@ input[type="range"].brand-slider {{
       <button type="button" class="tab-btn active" id="nav-tab-console" role="tab" aria-selected="true" aria-controls="panel-console">◉ Studio Console</button>
       <button type="button" class="tab-btn" id="nav-tab-script" role="tab" aria-selected="false" aria-controls="panel-script">▤ Script &amp; Prompter</button>
       <button type="button" class="tab-btn" id="nav-tab-projects" role="tab" aria-selected="false" aria-controls="panel-projects" style="display:none;">◈ Projects</button>
+      <button type="button" class="tab-btn" id="nav-tab-settings" role="tab" aria-selected="false" aria-controls="panel-settings" style="display:none;">⚙ Settings</button>
     </nav>
 
     <div id="panel-console" role="tabpanel">
@@ -3286,8 +4417,355 @@ input[type="range"].brand-slider {{
         </table>
       </div>
     </div>
+
+    <!-- ADMIN REMOTE SETTINGS MENUS PANEL -->
+    <div id="panel-settings" role="tabpanel" style="display:none;">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">STUDIO ADMINISTRATION &amp; REMOTE SETTINGS</span>
+          <div class="settings-btn-group">
+            <span class="badge" id="settings-ip-badge">LAN: --</span>
+            <button type="button" class="btn-subtle" id="btn-reload-all-settings">↻ Refresh Settings</button>
+          </div>
+        </div>
+
+        <nav class="sub-nav-tabs" role="tablist" aria-label="Settings categories">
+          <button type="button" class="sub-tab-btn active" id="subtab-audio" role="tab" aria-selected="true" aria-controls="settings-pane-audio">Audio &amp; Recording</button>
+          <button type="button" class="sub-tab-btn" id="subtab-prompter" role="tab" aria-selected="false" aria-controls="settings-pane-prompter">Prompter &amp; Whisper AI</button>
+          <button type="button" class="sub-tab-btn" id="subtab-samba" role="tab" aria-selected="false" aria-controls="settings-pane-samba">Samba Share</button>
+          <button type="button" class="sub-tab-btn" id="subtab-remote" role="tab" aria-selected="false" aria-controls="settings-pane-remote">Remote Producer &amp; SSL</button>
+          <button type="button" class="sub-tab-btn" id="subtab-webusers" role="tab" aria-selected="false" aria-controls="settings-pane-webusers">Web UI Logins</button>
+        </nav>
+
+        <!-- Sub-Tab 1: Audio & Recording Settings -->
+        <div id="settings-pane-audio" role="tabpanel">
+          <div class="info-box info-warn" id="audio-rec-lock-banner" style="display:none; margin-top:0; margin-bottom:12px;">
+            ⚠ Recording is currently active or paused. Audio hardware and recording format settings cannot be changed until recording stops.
+          </div>
+          <div class="settings-form-grid">
+            <div class="settings-field">
+              <label for="set-input-device">Input Audio Interface</label>
+              <select id="set-input-device" class="select-input"></select>
+            </div>
+            <div class="settings-field">
+              <label for="set-output-device">Playback Output Device</label>
+              <select id="set-output-device" class="select-input"></select>
+            </div>
+            <div class="settings-field">
+              <label for="set-bit-depth">Bit Depth</label>
+              <select id="set-bit-depth" class="select-input"></select>
+            </div>
+            <div class="settings-field">
+              <label for="set-sample-rate">Sample Rate</label>
+              <select id="set-sample-rate" class="select-input"></select>
+            </div>
+            <div class="settings-field">
+              <label for="set-recording-mode">Recording Mode</label>
+              <select id="set-recording-mode" class="select-input">
+                <option value="normal">Normal Mode (Standard Mono / Stereo Recording)</option>
+                <option value="studio">Studio Split Mode (Stereo: Left = Mic, Right = Tone + Talkback)</option>
+              </select>
+            </div>
+            <div class="settings-field">
+              <label for="set-channels">Recording Channels</label>
+              <select id="set-channels" class="select-input">
+                <option value="1">Mono (1 Channel)</option>
+                <option value="2">Stereo (2 Channels)</option>
+              </select>
+            </div>
+            <div class="settings-field">
+              <label for="set-input-channel">Mic Input Channel</label>
+              <select id="set-input-channel" class="select-input"></select>
+            </div>
+            <div class="settings-field">
+              <label for="set-tone-freq">Talkback Tone Frequency</label>
+              <select id="set-tone-freq" class="select-input"></select>
+            </div>
+            <div class="settings-field">
+              <label>Talkback Tone Duration (Press / Release)</label>
+              <div class="settings-inline-pair">
+                <select id="set-tone-press" class="select-input" aria-label="Press tone duration"></select>
+                <select id="set-tone-release" class="select-input" aria-label="Release tone duration"></select>
+              </div>
+            </div>
+            <div class="settings-field">
+              <label>Muted Mic Auto-Pause (Pause After / Session Stop)</label>
+              <div class="settings-inline-pair">
+                <select id="set-mute-auto-pause" class="select-input" aria-label="Muted mic auto-pause timeout"></select>
+                <select id="set-auto-pause-stop" class="select-input" aria-label="Auto-pause session stop timeout"></select>
+              </div>
+            </div>
+            <div class="settings-field">
+              <label for="set-osk">On-Screen Keyboard (Local Kiosk)</label>
+              <select id="set-osk" class="select-input">
+                <option value="true">Enabled (Touchscreen Mode)</option>
+                <option value="false">Disabled (Hardware Keyboard Mode)</option>
+              </select>
+            </div>
+            <div class="settings-field">
+              <label>Studio Clock Display (Time / Date)</label>
+              <div class="settings-inline-pair">
+                <select id="set-clock-time" class="select-input" aria-label="Clock time format"></select>
+                <select id="set-clock-date" class="select-input" aria-label="Clock date format"></select>
+              </div>
+            </div>
+          </div>
+
+          <div class="info-box" id="set-audio-mode-hint"></div>
+          <div class="info-box info-blue mono-pre" id="set-storage-preview"></div>
+          <div class="settings-feedback" id="audio-settings-feedback" role="status"></div>
+
+          <div class="settings-actions">
+            <button type="button" class="btn-subtle" id="btn-rescan-audio">↻ Rescan Audio Hardware</button>
+            <button type="button" class="btn-save-inline" id="btn-save-audio-settings">Save &amp; Apply Audio Settings</button>
+          </div>
+        </div>
+
+        <!-- Sub-Tab 2: Prompter & Whisper AI Settings -->
+        <div id="settings-pane-prompter" role="tabpanel" style="display:none;">
+          <p style="margin:0 0 12px; font-size:12px; color:#8B949E;">
+            Configure the Talent Teleprompter display, manual/autoscroll behavior, and optional local Whisper AI voice tracking.
+            Text in (parentheses), [brackets], or {{curly brackets}} is automatically excluded from AI lookahead.
+          </p>
+          <div class="settings-form-grid">
+            <div class="settings-field">
+              <label for="set-prompter-ai">Whisper AI Voice Tracking</label>
+              <select id="set-prompter-ai" class="select-input">
+                <option value="false">Disabled (Manual / Autoscroll Only)</option>
+                <option value="true">Enabled (Whisper AI Voice-Tracking Auto-Scroll)</option>
+              </select>
+            </div>
+            <div class="settings-field">
+              <label for="set-prompter-lookahead">AI Lookahead Window (spoken words)</label>
+              <input type="number" id="set-prompter-lookahead" class="text-input mono-input" min="3" max="40" value="12">
+            </div>
+            <div class="settings-field">
+              <label for="set-prompter-model">Whisper AI Model</label>
+              <select id="set-prompter-model" class="select-input"></select>
+            </div>
+            <div class="settings-field">
+              <label for="set-prompter-font">Default Prompter Text Size (pt)</label>
+              <input type="number" id="set-prompter-font" class="text-input mono-input" min="16" max="96" value="36">
+            </div>
+            <div class="settings-field">
+              <label for="set-prompter-scroll-mode">Default Manual Scroll Mode</label>
+              <select id="set-prompter-scroll-mode" class="select-input">
+                <option value="direct">Direct Navigation (Up/Down &amp; Wheel scroll directly)</option>
+                <option value="autoscroll">Autoscroll Cruise (Up/Down &amp; Wheel adjust speed)</option>
+              </select>
+            </div>
+            <div class="settings-field">
+              <label for="set-prompter-speed">Default Autoscroll Speed (px/sec)</label>
+              <input type="number" id="set-prompter-speed" class="text-input mono-input" min="10" max="240" step="5" value="45">
+            </div>
+          </div>
+
+          <div class="info-box" id="whisper-status-box">Checking Whisper AI backend status...</div>
+          <div class="progress-track" id="whisper-progress-track">
+            <div class="progress-fill" id="whisper-progress-fill"></div>
+          </div>
+          <div class="settings-feedback" id="prompter-settings-feedback" role="status"></div>
+
+          <div class="settings-actions">
+            <div class="settings-btn-group">
+              <button type="button" class="btn-success" id="btn-install-whisper">↓ Install / Download Whisper AI &amp; Model</button>
+              <button type="button" class="btn-subtle" id="btn-cancel-whisper" style="display:none;">Cancel Install</button>
+            </div>
+            <button type="button" class="btn-save-inline" id="btn-save-prompter-settings">Save Prompter Settings</button>
+          </div>
+        </div>
+
+        <!-- Sub-Tab 3: Samba Share Administration -->
+        <div id="settings-pane-samba" role="tabpanel" style="display:none;">
+          <p style="margin:0 0 10px; font-size:12px; color:#8B949E;">
+            Manage authenticated users for the <code>/storage</code> Samba network share. All files in <code>/storage</code> are permission-masked so authorized users have full read, write, and delete access.
+          </p>
+          <div class="settings-split">
+            <div class="settings-subcard">
+              <h3>Authorized Samba Users</h3>
+              <ul class="user-list" id="samba-users-list" aria-label="Authorized Samba users"></ul>
+              <div style="margin-top:10px;">
+                <button type="button" class="btn-danger" id="btn-samba-remove">✕ Remove Selected User</button>
+              </div>
+            </div>
+            <div class="settings-subcard">
+              <h3>Add User / Update Password</h3>
+              <div class="settings-field" style="margin-bottom:10px;">
+                <label for="samba-username">Username</label>
+                <input type="text" id="samba-username" class="text-input mono-input" placeholder="e.g. studio_engineer" maxlength="31" autocomplete="off">
+              </div>
+              <div class="settings-field" style="margin-bottom:10px;">
+                <label for="samba-password">Password (min 4 chars)</label>
+                <input type="password" id="samba-password" class="text-input mono-input" placeholder="Minimum 4 characters" autocomplete="new-password">
+              </div>
+              <div class="settings-field" style="margin-bottom:12px;">
+                <label for="samba-password-confirm">Confirm Password</label>
+                <input type="password" id="samba-password-confirm" class="text-input mono-input" placeholder="Confirm password" autocomplete="new-password">
+              </div>
+              <div class="settings-btn-group">
+                <button type="button" class="btn-success" id="btn-samba-add">+ Add New User</button>
+                <button type="button" class="btn-subtle" id="btn-samba-passwd">Update Password</button>
+              </div>
+              <div class="settings-feedback" id="samba-feedback" role="status"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-Tab 4: Remote Producer, Fail2Ban & SSL Setup -->
+        <div id="settings-pane-remote" role="tabpanel" style="display:none;">
+          <div class="settings-split" style="margin-top:0;">
+            <!-- Session & QR Card -->
+            <div class="settings-subcard">
+              <h3>1. Session Access, QR Code &amp; Rotation</h3>
+              <div class="qr-session-row">
+                <div class="qr-preview-box">
+                  <img id="admin-qr-img" alt="Remote Producer Session QR Code" src="">
+                </div>
+                <div style="flex:1 1 180px; display:flex; flex-direction:column; gap:8px;">
+                  <div style="font-size:13px; font-weight:700; color:#79C0FF;" id="admin-session-id">Session ID: --</div>
+                  <div>
+                    <div style="font-size:11px; color:#8B949E; margin-bottom:3px;">SESSION PASSCODE (PIN)</div>
+                    <span class="session-cred-pin" id="admin-session-pin">------</span>
+                  </div>
+                  <div style="font-size:12px; color:#8B949E;" id="admin-clients-count">Connected Producers: 0</div>
+                  <div>
+                    <button type="button" class="btn-subtle" id="btn-admin-rotate-session">↻ New Session &amp; Rotate Passcode</button>
+                  </div>
+                </div>
+              </div>
+              <div class="settings-field" style="margin-top:12px;">
+                <label for="admin-session-url">Producer Invite URL (HTTPS)</label>
+                <div class="input-row">
+                  <input type="text" id="admin-session-url" class="text-input mono-input" readonly>
+                  <button type="button" class="btn-subtle" id="btn-copy-session-url">Copy</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Privacy, Permissions & Fail2Ban Card -->
+            <div class="settings-subcard">
+              <h3>2. Privacy, Permissions &amp; Fail2Ban</h3>
+              <div class="control-row" style="margin-top:0; margin-bottom:8px;">
+                <label class="switch-label" for="set-send-talent-mic">
+                  <input type="checkbox" id="set-send-talent-mic" class="switch-input" role="switch">
+                  <span>Send Talent Mic Live to Remote Producer</span>
+                </label>
+              </div>
+              <div class="control-row" style="margin-top:0; margin-bottom:12px;">
+                <label class="switch-label" for="set-allow-project-rename">
+                  <input type="checkbox" id="set-allow-project-rename" class="switch-input" role="switch">
+                  <span>Allow Guest Producer to Update Project Name</span>
+                </label>
+              </div>
+              <div class="settings-inline-pair" style="margin-bottom:10px;">
+                <div class="settings-field">
+                  <label for="set-max-fails">Max Login Fails (1–20)</label>
+                  <input type="number" id="set-max-fails" class="text-input mono-input" min="1" max="20" value="5">
+                </div>
+                <div class="settings-field">
+                  <label for="set-ban-minutes">Base Ban (minutes)</label>
+                  <input type="number" id="set-ban-minutes" class="text-input mono-input" min="1" max="1440" value="15">
+                </div>
+              </div>
+              <div class="settings-inline-pair" style="margin-bottom:10px;">
+                <div class="settings-field">
+                  <label for="set-trusted-proxies">Trusted Reverse Proxies</label>
+                  <input type="text" id="set-trusted-proxies" class="text-input mono-input" placeholder="127.0.0.1, ::1">
+                </div>
+                <div class="settings-field">
+                  <label for="set-server-port">HTTPS Server Port</label>
+                  <input type="number" id="set-server-port" class="text-input mono-input" min="1024" max="65535" value="8443">
+                </div>
+              </div>
+              <div class="settings-btn-group">
+                <button type="button" class="btn-save-inline" id="btn-save-remote-settings">Save Security &amp; Privacy</button>
+                <button type="button" class="btn-subtle" id="btn-admin-unban">Unlock IPs (0)</button>
+              </div>
+              <div class="settings-feedback" id="remote-settings-feedback" role="status"></div>
+            </div>
+          </div>
+
+          <!-- SSL Certificate Card -->
+          <div class="settings-subcard" style="margin-top:14px;">
+            <h3>3. SSL / TLS Certificate Management</h3>
+            <div class="info-box mono-pre" id="admin-ssl-summary" style="margin-top:0; margin-bottom:12px;">Checking SSL certificate...</div>
+            <div class="settings-btn-group" style="margin-bottom:12px;">
+              <button type="button" class="btn-subtle" id="btn-ssl-import">Import Issued Cert (/storage/ssl)</button>
+              <button type="button" class="btn-subtle" id="btn-ssl-regen">↺ Regenerate Self-Signed Cert</button>
+            </div>
+            <div class="settings-form-grid">
+              <div class="settings-field">
+                <label for="set-ssl-cert-path">Custom Certificate Path (.pem / .crt)</label>
+                <input type="text" id="set-ssl-cert-path" class="text-input mono-input" placeholder="Optional custom fullchain/cert.pem path">
+              </div>
+              <div class="settings-field">
+                <label for="set-ssl-key-path">Custom Private Key Path (.key / .pem)</label>
+                <input type="text" id="set-ssl-key-path" class="text-input mono-input" placeholder="Optional custom privkey/key.pem path">
+              </div>
+            </div>
+            <div style="margin-top:10px;">
+              <button type="button" class="btn-subtle" id="btn-ssl-custom">Install &amp; Apply Custom Cert Paths</button>
+            </div>
+            <div class="settings-feedback" id="ssl-feedback" role="status"></div>
+          </div>
+        </div>
+
+        <!-- Sub-Tab 5: Web UI Local Logins -->
+        <div id="settings-pane-webusers" role="tabpanel" style="display:none;">
+          <p style="margin:0 0 10px; font-size:12px; color:#8B949E;">
+            Manage defined local Web UI accounts for standing access without needing the temporary Session ID and 6-digit PIN.
+            <strong>Admin</strong> accounts have full access to remote studio settings; <strong>Producer</strong> accounts have standing project and script access only.
+          </p>
+          <div class="settings-split">
+            <div class="settings-subcard">
+              <h3>Defined Local Web UI Accounts</h3>
+              <ul class="user-list" id="web-users-list" aria-label="Defined local Web UI accounts"></ul>
+              <div style="margin-top:10px;">
+                <button type="button" class="btn-danger" id="btn-webuser-remove">✕ Remove Selected Account</button>
+              </div>
+            </div>
+            <div class="settings-subcard">
+              <h3>Add Account / Update Password</h3>
+              <div class="settings-field" style="margin-bottom:10px;">
+                <label for="webuser-username">Username</label>
+                <input type="text" id="webuser-username" class="text-input mono-input" placeholder="e.g. producer" maxlength="32" autocomplete="off">
+              </div>
+              <div class="settings-field" style="margin-bottom:10px;">
+                <label for="webuser-role">Account Role</label>
+                <select id="webuser-role" class="select-input">
+                  <option value="admin">Admin (Full Remote Settings, Projects &amp; Scripts)</option>
+                  <option value="producer">Producer (Standing Projects &amp; Scripts Only)</option>
+                </select>
+              </div>
+              <div class="settings-field" style="margin-bottom:10px;">
+                <label for="webuser-password">Password (min 6 chars)</label>
+                <input type="password" id="webuser-password" class="text-input mono-input" placeholder="Minimum 6 characters" autocomplete="new-password">
+              </div>
+              <div class="settings-field" style="margin-bottom:12px;">
+                <label for="webuser-password-confirm">Confirm Password</label>
+                <input type="password" id="webuser-password-confirm" class="text-input mono-input" placeholder="Confirm password" autocomplete="new-password">
+              </div>
+              <div class="settings-btn-group">
+                <button type="button" class="btn-success" id="btn-webuser-add">+ Add Local Login</button>
+                <button type="button" class="btn-subtle" id="btn-webuser-passwd">Update Password</button>
+              </div>
+              <div class="settings-feedback" id="webusers-feedback" role="status"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </section>
 </main>
+
+<dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-dialog-title">
+  <h3 id="confirm-dialog-title">Confirm Action</h3>
+  <p id="confirm-dialog-message"></p>
+  <div class="dialog-actions">
+    <button type="button" class="btn-subtle" id="confirm-dialog-cancel">Cancel</button>
+    <button type="button" class="btn-danger" id="confirm-dialog-ok">Confirm</button>
+  </div>
+</dialog>
 
 <script nonce="{csp_nonce}">
 (function() {{
@@ -3296,7 +4774,11 @@ input[type="range"].brand-slider {{
   let isAuthenticated = {auth_str};
   let authKind = {safe_js_auth_kind};
   let authUser = {safe_js_auth_user};
+  let authRole = {safe_js_auth_role};
   const hasLocalUsers = {has_local_users_str};
+  function isAdminUser() {{
+    return authKind === "local" && authRole === "admin";
+  }}
   const initialError = {safe_js_initial_error};
   const initialRetryAfter = {safe_js_retry_after};
   let lockoutTimer = null;
@@ -3377,9 +4859,11 @@ input[type="range"].brand-slider {{
   const navTabConsole = document.getElementById("nav-tab-console");
   const navTabScript = document.getElementById("nav-tab-script");
   const navTabProjects = document.getElementById("nav-tab-projects");
+  const navTabSettings = document.getElementById("nav-tab-settings");
   const panelConsole = document.getElementById("panel-console");
   const panelScript = document.getElementById("panel-script");
   const panelProjects = document.getElementById("panel-projects");
+  const panelSettings = document.getElementById("panel-settings");
   const scriptProjectSelect = document.getElementById("script-project-select");
   const btnReloadScript = document.getElementById("btn-reload-script");
   const scriptEditor = document.getElementById("script-editor");
@@ -3502,28 +4986,38 @@ input[type="range"].brand-slider {{
   btnModeLocal.addEventListener("click", function() {{ setLoginMode("local"); }});
 
   function switchNavTab(tabName) {{
+    if (tabName === "settings" && !isAdminUser()) {{
+      tabName = "console";
+    }}
     activeNavTab = tabName;
     const isConsole = tabName === "console";
     const isScript = tabName === "script";
     const isProjects = tabName === "projects";
+    const isSettings = tabName === "settings";
     panelConsole.style.display = isConsole ? "block" : "none";
     panelScript.style.display = isScript ? "block" : "none";
     panelProjects.style.display = isProjects ? "block" : "none";
+    panelSettings.style.display = isSettings ? "block" : "none";
     navTabConsole.className = isConsole ? "tab-btn active" : "tab-btn";
     navTabConsole.setAttribute("aria-selected", isConsole ? "true" : "false");
     navTabScript.className = isScript ? "tab-btn active" : "tab-btn";
     navTabScript.setAttribute("aria-selected", isScript ? "true" : "false");
     navTabProjects.className = isProjects ? "tab-btn active" : "tab-btn";
     navTabProjects.setAttribute("aria-selected", isProjects ? "true" : "false");
+    navTabSettings.className = isSettings ? "tab-btn active" : "tab-btn";
+    navTabSettings.setAttribute("aria-selected", isSettings ? "true" : "false");
     if (isScript) {{
       loadScriptForProject(editingScriptProject || latestProjectName || "");
     }} else if (isProjects && authKind === "local") {{
       refreshProjectsList();
+    }} else if (isSettings && isAdminUser()) {{
+      loadAdminSettings(false);
     }}
   }}
   navTabConsole.addEventListener("click", function() {{ switchNavTab("console"); }});
   navTabScript.addEventListener("click", function() {{ switchNavTab("script"); }});
   navTabProjects.addEventListener("click", function() {{ switchNavTab("projects"); }});
+  navTabSettings.addEventListener("click", function() {{ switchNavTab("settings"); }});
 
   function showView(authenticated) {{
     isAuthenticated = authenticated;
@@ -3534,6 +5028,7 @@ input[type="range"].brand-slider {{
       consoleView.style.display = "block";
       btnLogout.style.display = "inline-block";
       navTabProjects.style.display = (authKind === "local") ? "inline-block" : "none";
+      navTabSettings.style.display = isAdminUser() ? "inline-block" : "none";
       if (authKind === "local") {{
         refreshProjectsList();
       }}
@@ -3542,10 +5037,16 @@ input[type="range"].brand-slider {{
     }} else {{
       authKind = "";
       authUser = "";
+      authRole = "";
+      stopWhisperPoll();
       loginView.style.display = "block";
       consoleView.style.display = "none";
       btnLogout.style.display = "none";
       navTabProjects.style.display = "none";
+      navTabSettings.style.display = "none";
+      if (activeNavTab === "settings" || activeNavTab === "projects") {{
+        switchNavTab("console");
+      }}
       hdrSession.textContent = "Session: Auth Required";
       hdrProject.textContent = "Project: --";
       hdrConn.textContent = "● Auth Required";
@@ -3602,6 +5103,7 @@ input[type="range"].brand-slider {{
       if (resp.ok && data.ok) {{
         authKind = data.auth_kind || "session";
         authUser = data.username || "";
+        authRole = data.role || "";
         // Clean token from URL bar for security
         if (window.history && window.history.replaceState) {{
           window.history.replaceState({{}}, document.title, "/");
@@ -4171,6 +5673,9 @@ input[type="range"].brand-slider {{
       ? "Project name cannot be changed while recording"
       : "Update active Project Name";
     btnSaveProject.disabled = latestIsRecording || latestIsRecordPaused;
+    if (typeof updateAudioRecordingLockUi === "function") {{
+      updateAudioRecordingLockUi(latestIsRecording || latestIsRecordPaused);
+    }}
     if (!latestAllowProjectRename && projectEditBar.style.display === "flex") {{
       closeProjectEditBar();
     }}
@@ -4680,6 +6185,904 @@ input[type="range"].brand-slider {{
   btnCreateProject.addEventListener("click", function() {{ createProjectFromBar(false); }});
   btnCreateActivateProject.addEventListener("click", function() {{ createProjectFromBar(true); }});
   btnRefreshProjects.addEventListener("click", refreshProjectsList);
+
+  // ------------------------------------------------------------------
+  // Admin Remote Settings Menus
+  // ------------------------------------------------------------------
+  let adminSettingsCache = null;
+  let whisperPollTimer = null;
+  let selectedSambaUser = "";
+  let selectedWebUser = "";
+
+  const settingsIpBadge = document.getElementById("settings-ip-badge");
+  const btnReloadAllSettings = document.getElementById("btn-reload-all-settings");
+  const subtabButtons = {{
+    audio: document.getElementById("subtab-audio"),
+    prompter: document.getElementById("subtab-prompter"),
+    samba: document.getElementById("subtab-samba"),
+    remote: document.getElementById("subtab-remote"),
+    webusers: document.getElementById("subtab-webusers")
+  }};
+  const settingsPanes = {{
+    audio: document.getElementById("settings-pane-audio"),
+    prompter: document.getElementById("settings-pane-prompter"),
+    samba: document.getElementById("settings-pane-samba"),
+    remote: document.getElementById("settings-pane-remote"),
+    webusers: document.getElementById("settings-pane-webusers")
+  }};
+
+  // Audio & Recording elements
+  const audioRecLockBanner = document.getElementById("audio-rec-lock-banner");
+  const setInputDevice = document.getElementById("set-input-device");
+  const setOutputDevice = document.getElementById("set-output-device");
+  const setBitDepth = document.getElementById("set-bit-depth");
+  const setSampleRate = document.getElementById("set-sample-rate");
+  const setRecordingMode = document.getElementById("set-recording-mode");
+  const setChannels = document.getElementById("set-channels");
+  const setInputChannel = document.getElementById("set-input-channel");
+  const setToneFreq = document.getElementById("set-tone-freq");
+  const setTonePress = document.getElementById("set-tone-press");
+  const setToneRelease = document.getElementById("set-tone-release");
+  const setMuteAutoPause = document.getElementById("set-mute-auto-pause");
+  const setAutoPauseStop = document.getElementById("set-auto-pause-stop");
+  const setOsk = document.getElementById("set-osk");
+  const setClockTime = document.getElementById("set-clock-time");
+  const setClockDate = document.getElementById("set-clock-date");
+  const setAudioModeHint = document.getElementById("set-audio-mode-hint");
+  const setStoragePreview = document.getElementById("set-storage-preview");
+  const audioSettingsFeedback = document.getElementById("audio-settings-feedback");
+  const btnRescanAudio = document.getElementById("btn-rescan-audio");
+  const btnSaveAudioSettings = document.getElementById("btn-save-audio-settings");
+
+  // Prompter & Whisper AI elements
+  const setPrompterAi = document.getElementById("set-prompter-ai");
+  const setPrompterLookahead = document.getElementById("set-prompter-lookahead");
+  const setPrompterModel = document.getElementById("set-prompter-model");
+  const setPrompterFont = document.getElementById("set-prompter-font");
+  const setPrompterScrollMode = document.getElementById("set-prompter-scroll-mode");
+  const setPrompterSpeed = document.getElementById("set-prompter-speed");
+  const whisperStatusBox = document.getElementById("whisper-status-box");
+  const whisperProgressTrack = document.getElementById("whisper-progress-track");
+  const whisperProgressFill = document.getElementById("whisper-progress-fill");
+  const prompterSettingsFeedback = document.getElementById("prompter-settings-feedback");
+  const btnInstallWhisper = document.getElementById("btn-install-whisper");
+  const btnCancelWhisper = document.getElementById("btn-cancel-whisper");
+  const btnSavePrompterSettings = document.getElementById("btn-save-prompter-settings");
+
+  // Samba Share elements
+  const sambaUsersList = document.getElementById("samba-users-list");
+  const btnSambaRemove = document.getElementById("btn-samba-remove");
+  const sambaUsernameInput = document.getElementById("samba-username");
+  const sambaPasswordInput = document.getElementById("samba-password");
+  const sambaPasswordConfirmInput = document.getElementById("samba-password-confirm");
+  const btnSambaAdd = document.getElementById("btn-samba-add");
+  const btnSambaPasswd = document.getElementById("btn-samba-passwd");
+  const sambaFeedback = document.getElementById("samba-feedback");
+
+  // Remote Producer & SSL elements
+  const adminQrImg = document.getElementById("admin-qr-img");
+  const adminSessionId = document.getElementById("admin-session-id");
+  const adminSessionPin = document.getElementById("admin-session-pin");
+  const adminClientsCount = document.getElementById("admin-clients-count");
+  const adminSessionUrl = document.getElementById("admin-session-url");
+  const btnAdminRotateSession = document.getElementById("btn-admin-rotate-session");
+  const btnCopySessionUrl = document.getElementById("btn-copy-session-url");
+  const setSendTalentMic = document.getElementById("set-send-talent-mic");
+  const setAllowProjectRename = document.getElementById("set-allow-project-rename");
+  const setMaxFails = document.getElementById("set-max-fails");
+  const setBanMinutes = document.getElementById("set-ban-minutes");
+  const setTrustedProxies = document.getElementById("set-trusted-proxies");
+  const setServerPort = document.getElementById("set-server-port");
+  const btnSaveRemoteSettings = document.getElementById("btn-save-remote-settings");
+  const btnAdminUnban = document.getElementById("btn-admin-unban");
+  const remoteSettingsFeedback = document.getElementById("remote-settings-feedback");
+  const adminSslSummary = document.getElementById("admin-ssl-summary");
+  const btnSslImport = document.getElementById("btn-ssl-import");
+  const btnSslRegen = document.getElementById("btn-ssl-regen");
+  const setSslCertPath = document.getElementById("set-ssl-cert-path");
+  const setSslKeyPath = document.getElementById("set-ssl-key-path");
+  const btnSslCustom = document.getElementById("btn-ssl-custom");
+  const sslFeedback = document.getElementById("ssl-feedback");
+
+  // Web UI Local Logins elements
+  const webUsersList = document.getElementById("web-users-list");
+  const btnWebUserRemove = document.getElementById("btn-webuser-remove");
+  const webUserUsernameInput = document.getElementById("webuser-username");
+  const webUserRoleSelect = document.getElementById("webuser-role");
+  const webUserPasswordInput = document.getElementById("webuser-password");
+  const webUserPasswordConfirmInput = document.getElementById("webuser-password-confirm");
+  const btnWebUserAdd = document.getElementById("btn-webuser-add");
+  const btnWebUserPasswd = document.getElementById("btn-webuser-passwd");
+  const webUsersFeedback = document.getElementById("webusers-feedback");
+
+  // Native accessible confirmation modal
+  const confirmDialog = document.getElementById("confirm-dialog");
+  const confirmDialogTitle = document.getElementById("confirm-dialog-title");
+  const confirmDialogMessage = document.getElementById("confirm-dialog-message");
+  const confirmDialogCancel = document.getElementById("confirm-dialog-cancel");
+  const confirmDialogOk = document.getElementById("confirm-dialog-ok");
+
+  function showConfirmModal(title, message, okLabel) {{
+    if (!confirmDialog || typeof confirmDialog.showModal !== "function") {{
+      return Promise.resolve(window.confirm(message));
+    }}
+    return new Promise(function(resolve) {{
+      confirmDialogTitle.textContent = title || "Confirm Action";
+      confirmDialogMessage.textContent = message || "";
+      confirmDialogOk.textContent = okLabel || "Confirm";
+      function cleanup(result) {{
+        confirmDialogCancel.removeEventListener("click", onCancel);
+        confirmDialogOk.removeEventListener("click", onOk);
+        confirmDialog.removeEventListener("cancel", onCancel);
+        if (confirmDialog.open) {{
+          confirmDialog.close();
+        }}
+        resolve(result);
+      }}
+      function onCancel() {{ cleanup(false); }}
+      function onOk() {{ cleanup(true); }}
+      confirmDialogCancel.addEventListener("click", onCancel);
+      confirmDialogOk.addEventListener("click", onOk);
+      confirmDialog.addEventListener("cancel", onCancel);
+      confirmDialog.showModal();
+    }});
+  }}
+
+  function setSettingsFeedback(el, msg, isError) {{
+    if (!el) return;
+    if (!msg) {{
+      el.style.display = "none";
+      el.textContent = "";
+      return;
+    }}
+    el.textContent = msg;
+    el.style.color = isError ? "#FFA198" : "#7EE787";
+    el.style.display = "block";
+  }}
+
+  function switchSettingsSubTab(subName) {{
+    Object.keys(subtabButtons).forEach(function(key) {{
+      const active = key === subName;
+      if (subtabButtons[key]) {{
+        subtabButtons[key].className = active ? "sub-tab-btn active" : "sub-tab-btn";
+        subtabButtons[key].setAttribute("aria-selected", active ? "true" : "false");
+      }}
+      if (settingsPanes[key]) {{
+        settingsPanes[key].style.display = active ? "block" : "none";
+      }}
+    }});
+  }}
+
+  Object.keys(subtabButtons).forEach(function(key) {{
+    if (subtabButtons[key]) {{
+      subtabButtons[key].addEventListener("click", function() {{ switchSettingsSubTab(key); }});
+    }}
+  }});
+
+  function updateAudioRecordingLockUi(locked) {{
+    if (!audioRecLockBanner || !btnSaveAudioSettings) return;
+    audioRecLockBanner.style.display = locked ? "block" : "none";
+    btnSaveAudioSettings.disabled = Boolean(locked);
+  }}
+
+  function formatDurationLabel(sec, defaultSec) {{
+    const val = Math.max(0, Number(sec) || 0);
+    if (val <= 0) return "Off (0.0s — Disabled)";
+    const numStr = (val === Math.round(val)) ? val.toFixed(1) : String(val);
+    const unit = Math.abs(val - 1.0) < 1e-6 ? "second" : "seconds";
+    const suffix = Math.abs(val - defaultSec) < 1e-6 ? " (Default)" : "";
+    return numStr + " " + unit + suffix;
+  }}
+
+  function setSelectOptions(sel, items, selectedVal, customLabelFn) {{
+    sel.innerHTML = "";
+    let matched = false;
+    const targetStr = String(selectedVal);
+    items.forEach(function(item) {{
+      const opt = document.createElement("option");
+      opt.value = String(item[0]);
+      opt.textContent = String(item[1]);
+      if (opt.value === targetStr || (Number.isFinite(Number(item[0])) && Number.isFinite(Number(selectedVal)) && Math.abs(Number(item[0]) - Number(selectedVal)) < 1e-3)) {{
+        opt.selected = true;
+        matched = true;
+      }}
+      sel.appendChild(opt);
+    }});
+    if (!matched && selectedVal !== undefined && selectedVal !== null && targetStr !== "") {{
+      const opt = document.createElement("option");
+      opt.value = targetStr;
+      opt.textContent = customLabelFn ? customLabelFn(selectedVal) : targetStr;
+      opt.selected = true;
+      sel.appendChild(opt);
+    }}
+  }}
+
+  function findCaptureDevice(devId) {{
+    if (!adminSettingsCache || !adminSettingsCache.devices) return null;
+    const list = adminSettingsCache.devices.capture || [];
+    for (let i = 0; i < list.length; i++) {{
+      if (list[i].device_id === devId) return list[i];
+    }}
+    return null;
+  }}
+
+  function updateDeviceCapabilitiesUi(useSavedValues) {{
+    if (!adminSettingsCache) return;
+    const s = adminSettingsCache.audio_settings || {{}};
+    const devId = setInputDevice.value || "";
+    const dev = findCaptureDevice(devId);
+    const known = (s.known_device_defaults && s.known_device_defaults[devId]) || {{}};
+
+    const bitDepths = dev ? dev.supported_bit_depths : [16, 24, 32];
+    const sampleRates = dev ? dev.supported_sample_rates : [44100, 48000, 96000];
+    const maxCh = dev ? Math.max(1, dev.max_channels || 1) : 1;
+
+    let targetBd = dev ? dev.max_bit_depth : (s.bit_depth || 24);
+    let targetSr = dev ? dev.max_sample_rate : (s.sample_rate || 48000);
+    if (useSavedValues && bitDepths.indexOf(Number(s.bit_depth)) !== -1) {{
+      targetBd = Number(s.bit_depth);
+    }} else if (known.bit_depth && bitDepths.indexOf(Number(known.bit_depth)) !== -1) {{
+      targetBd = Number(known.bit_depth);
+    }}
+    if (useSavedValues && sampleRates.indexOf(Number(s.sample_rate)) !== -1) {{
+      targetSr = Number(s.sample_rate);
+    }} else if (known.sample_rate && sampleRates.indexOf(Number(known.sample_rate)) !== -1) {{
+      targetSr = Number(known.sample_rate);
+    }}
+
+    setSelectOptions(
+      setBitDepth,
+      bitDepths.map(function(bd) {{ return [bd, bd + "-bit PCM"]; }}),
+      targetBd
+    );
+    setSelectOptions(
+      setSampleRate,
+      sampleRates.map(function(sr) {{ return [sr, Number(sr).toLocaleString() + " Hz"]; }}),
+      targetSr
+    );
+
+    const chOpts = [];
+    for (let i = 0; i < maxCh; i++) {{
+      chOpts.push([i, "Input Channel " + (i + 1) + (i === 0 ? " (Default)" : "")]);
+    }}
+    setSelectOptions(setInputChannel, chOpts, Number(s.input_channel || 0));
+    updateAudioModeAndStoragePreview();
+  }}
+
+  function formatRemainingDurationJs(sec) {{
+    const total = Math.max(0, Math.floor(Number(sec) || 0));
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad2 = function(n) {{ return n < 10 ? "0" + n : String(n); }};
+    if (hrs >= 100) return hrs.toLocaleString() + "h " + pad2(mins) + "m";
+    return pad2(hrs) + "h " + pad2(mins) + "m " + pad2(s) + "s";
+  }}
+
+  function updateAudioModeAndStoragePreview() {{
+    const studio = setRecordingMode.value === "studio";
+    if (studio) {{
+      setChannels.value = "2";
+      setChannels.disabled = true;
+    }} else {{
+      setChannels.disabled = false;
+    }}
+
+    const freqVal = Number(setToneFreq.value || 1000);
+    const pressVal = Number(setTonePress.value || 0);
+    const relVal = Number(setToneRelease.value || 0);
+    const pressStr = pressVal > 0 ? (pressVal + "-second") : "disabled (0s)";
+    const relStr = relVal > 0
+      ? ("emits a " + relVal + "-second release tone (" + freqVal + " Hz) on the Right channel when concluded")
+      : "concludes without a release tone (0s)";
+
+    if (studio) {{
+      setAudioModeHint.textContent =
+        "Studio Split Mode Active: Output WAV is Stereo (2-channel). Microphone is recorded to the Left channel while the Right channel remains silent. " +
+        "Holding Talkback mutes Left, plays a " + pressStr + " marker tone (" + freqVal + " Hz), records spoken notes on Right, and " + relStr + ".";
+    }} else {{
+      setAudioModeHint.textContent =
+        "Normal Mode Active: Records microphone directly in Mono (1-channel) or Stereo (2-channel) at the selected bit depth and sample rate. " +
+        "Holding Talkback mixes marker tones and spoken notes directly onto the main recording channel(s).";
+    }}
+
+    const st = adminSettingsCache && adminSettingsCache.storage;
+    if (!st || !st.available) {{
+      setStoragePreview.textContent = "Storage: Unavailable";
+      setStoragePreview.className = "info-box mono-pre";
+      return;
+    }}
+    const bd = Number(setBitDepth.value || 24);
+    const sr = Number(setSampleRate.value || 48000);
+    const ch = studio ? 2 : Number(setChannels.value || 1);
+    const byteRate = sr * ch * (bd / 8);
+    const mbPerMin = (byteRate * 60) / (1024 * 1024);
+    const remSec = byteRate > 0 ? (Number(st.free_bytes || 0) / byteRate) : 0;
+    const chLabel = studio ? "Studio Split Stereo (2ch)" : (ch >= 2 ? "Stereo (2ch)" : "Mono (1ch)");
+    const prefix = st.level === "full"
+      ? "⚠ DRIVE FULL — "
+      : (st.level === "critical" ? "⚠ CRITICAL LOW SPACE — " : (st.level === "warning" ? "⚠ LOW DISK SPACE — " : ""));
+    setStoragePreview.textContent =
+      prefix + "/storage Utilization: " + Number(st.used_percent).toFixed(1) + "% used (" +
+      st.formatted_free + " free of " + st.formatted_total + ")  •  Rate: " +
+      mbPerMin.toFixed(1) + " MB/min (" + bd + "-bit / " + sr.toLocaleString() + " Hz / " + chLabel +
+      ")  •  Time Remaining: " + formatRemainingDurationJs(remSec);
+    setStoragePreview.className =
+      "info-box mono-pre " + (st.level === "full" || st.level === "critical" ? "info-err" : (st.level === "warning" ? "info-warn" : "info-blue"));
+  }}
+
+  function renderWhisperStatus(w) {{
+    if (!w) return;
+    const backend = w.backend || {{}};
+    const vk = w.vulkan || {{}};
+    const inst = w.install || {{}};
+    const lines = ["Whisper Backend Status: " + (backend.detail || "Unknown")];
+    if (vk.has_render_node) {{
+      lines.push("iGPU Acceleration: " + (vk.detail || ""));
+    }}
+    if (inst.installing) {{
+      whisperStatusBox.textContent = inst.status || "Installing Whisper AI...";
+      whisperStatusBox.className = "info-box info-blue";
+      whisperProgressTrack.style.display = "block";
+      whisperProgressFill.style.width = Math.max(0, Math.min(100, Number(inst.progress || 0))) + "%";
+      btnInstallWhisper.disabled = true;
+      btnInstallWhisper.textContent = "Installing Whisper AI...";
+      btnCancelWhisper.style.display = "inline-block";
+      startWhisperPoll();
+      return;
+    }}
+    stopWhisperPoll();
+    whisperProgressTrack.style.display = "none";
+    btnInstallWhisper.disabled = false;
+    btnCancelWhisper.style.display = "none";
+    if (inst.ok === false && inst.status) {{
+      lines.push("Last Install Notice: " + inst.status);
+    }}
+    whisperStatusBox.textContent = lines.join("\\n");
+    if (backend.available) {{
+      whisperStatusBox.className = "info-box info-ok mono-pre";
+      btnInstallWhisper.textContent = backend.backend === "whisper-cli"
+        ? "⚡ Upgrade to Persistent whisper-server"
+        : "✓ Whisper Ready (Re-verify / Download Model)";
+    }} else {{
+      whisperStatusBox.className = "info-box info-warn mono-pre";
+      btnInstallWhisper.textContent = "↓ Install / Download Whisper AI & Model";
+    }}
+  }}
+
+  function startWhisperPoll() {{
+    if (whisperPollTimer) return;
+    whisperPollTimer = setInterval(async function() {{
+      if (!isAdminUser()) {{
+        stopWhisperPoll();
+        return;
+      }}
+      try {{
+        const model = setPrompterModel.value || "tiny.en";
+        const r = await fetch("/api/admin/whisper/status?model=" + encodeURIComponent(model), {{ cache: "no-store" }});
+        const d = await r.json();
+        if (r.ok && d.ok) {{
+          renderWhisperStatus(d);
+        }}
+      }} catch (_e) {{}}
+    }}, 1200);
+  }}
+
+  function stopWhisperPoll() {{
+    if (whisperPollTimer) {{
+      clearInterval(whisperPollTimer);
+      whisperPollTimer = null;
+    }}
+  }}
+
+  function renderSambaUsersList(users) {{
+    sambaUsersList.innerHTML = "";
+    const list = Array.isArray(users) ? users : [];
+    if (list.length === 0) {{
+      const li = document.createElement("li");
+      li.className = "user-list-empty";
+      li.textContent = "No Samba users configured.";
+      sambaUsersList.appendChild(li);
+      return;
+    }}
+    list.forEach(function(uname) {{
+      const li = document.createElement("li");
+      li.className = "user-list-item" + (uname === selectedSambaUser ? " selected" : "");
+      li.textContent = uname;
+      li.addEventListener("click", function() {{
+        selectedSambaUser = uname;
+        sambaUsernameInput.value = uname;
+        renderSambaUsersList(list);
+      }});
+      sambaUsersList.appendChild(li);
+    }});
+  }}
+
+  function renderWebUsersList(users) {{
+    webUsersList.innerHTML = "";
+    const list = Array.isArray(users) ? users : [];
+    if (list.length === 0) {{
+      const li = document.createElement("li");
+      li.className = "user-list-empty";
+      li.textContent = "No local Web UI accounts defined.";
+      webUsersList.appendChild(li);
+      return;
+    }}
+    list.forEach(function(acct) {{
+      const uname = acct.username || "";
+      const role = acct.role || "admin";
+      const li = document.createElement("li");
+      li.className = "user-list-item" + (uname === selectedWebUser ? " selected" : "");
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = uname + (uname === authUser ? " (You)" : "");
+      const roleBadge = document.createElement("span");
+      roleBadge.className = "badge";
+      roleBadge.textContent = role.toUpperCase();
+      li.appendChild(nameSpan);
+      li.appendChild(roleBadge);
+      li.addEventListener("click", function() {{
+        selectedWebUser = uname;
+        webUserUsernameInput.value = uname;
+        webUserRoleSelect.value = role === "producer" ? "producer" : "admin";
+        renderWebUsersList(list);
+      }});
+      webUsersList.appendChild(li);
+    }});
+  }}
+
+  function renderSslSummary(sslInfo) {{
+    if (!sslInfo) return;
+    const modeLabel = sslInfo.mode === "self-signed" ? "Self-Signed (Default)" : "Issued / Custom Certificate";
+    const validStr = sslInfo.valid ? "✓ Valid" : ("⚠ " + (sslInfo.error || "Invalid"));
+    const sans = (Array.isArray(sslInfo.san_entries) && sslInfo.san_entries.length > 0)
+      ? sslInfo.san_entries.slice(0, 4).join(", ")
+      : "localhost";
+    const fp = sslInfo.fingerprint_sha256 ? (sslInfo.fingerprint_sha256.slice(0, 40) + "...") : "--";
+    adminSslSummary.textContent = [
+      "Status: " + validStr + "  |  Mode: " + modeLabel,
+      "Subject: " + (sslInfo.subject || "CN=Alpine-Recording-Station"),
+      "SANs: " + sans,
+      "Expires: " + (sslInfo.not_after || "N/A"),
+      "SHA-256: " + fp
+    ].join("\\n");
+    adminSslSummary.className = "info-box mono-pre " + (sslInfo.valid ? "info-ok" : "info-warn");
+    if (sslInfo.ssl_cert_path !== undefined) setSslCertPath.value = sslInfo.ssl_cert_path || "";
+    if (sslInfo.ssl_key_path !== undefined) setSslKeyPath.value = sslInfo.ssl_key_path || "";
+  }}
+
+  function renderRemoteSection(rp) {{
+    if (!rp) return;
+    adminSessionId.textContent = "Session ID: " + (rp.session_id || "--");
+    adminSessionPin.textContent = rp.session_passcode || "------";
+    adminClientsCount.textContent = "Connected Producers: " + (rp.connected_clients || 0);
+    adminSessionUrl.value = rp.session_url || "";
+    adminQrImg.src = "/api/qr.svg?v=" + encodeURIComponent(rp.session_id || String(Date.now()));
+    setSendTalentMic.checked = Boolean(rp.send_talent_mic);
+    setAllowProjectRename.checked = Boolean(rp.allow_project_rename);
+    setMaxFails.value = String(rp.max_login_attempts || 5);
+    setBanMinutes.value = String(Math.max(1, Math.round((Number(rp.ban_duration_sec) || 900) / 60)));
+    setTrustedProxies.value = rp.trusted_proxies || "";
+    setServerPort.value = String(rp.configured_port || rp.port || 8443);
+    const bannedCount = Array.isArray(rp.banned_ips) ? rp.banned_ips.length : 0;
+    btnAdminUnban.textContent = "Unlock IPs (" + bannedCount + ")";
+    btnAdminUnban.disabled = bannedCount === 0;
+  }}
+
+  function populateAdminSettingsUi(data) {{
+    adminSettingsCache = data;
+    if (data.network && data.network.primary_ip_display) {{
+      settingsIpBadge.textContent = data.network.primary_ip_display;
+    }}
+    updateAudioRecordingLockUi(Boolean(data.is_recording));
+
+    const s = data.audio_settings || {{}};
+    const devs = data.devices || {{ capture: [], playback: [] }};
+    const opts = data.options || {{}};
+
+    // Capture devices
+    const capOpts = (devs.capture || []).length > 0
+      ? devs.capture.map(function(d) {{ return [d.device_id, d.display_name]; }})
+      : [["", "No Audio Capture Interface Detected"]];
+    setSelectOptions(
+      setInputDevice,
+      capOpts,
+      s.input_device || (devs.capture && devs.capture[0] ? devs.capture[0].device_id : ""),
+      function(v) {{ return "[Disconnected] " + v; }}
+    );
+
+    // Playback devices
+    const playOpts = [["same", "Same as Input USB Audio Interface (Default)"]].concat(
+      (devs.playback || []).map(function(d) {{ return [d.device_id, d.display_name]; }})
+    );
+    setSelectOptions(setOutputDevice, playOpts, s.output_device || "same");
+
+    setRecordingMode.value = s.studio_mode ? "studio" : "normal";
+    setChannels.value = String(s.studio_mode ? 2 : (s.channels || 1));
+
+    setSelectOptions(
+      setToneFreq,
+      opts.talkback_tone_freqs || [],
+      s.talkback_tone_hz,
+      function(v) {{ return v + " Hz (Custom)"; }}
+    );
+    const durOptsPress = (opts.talkback_tone_durations || []).map(function(v) {{ return [v, formatDurationLabel(v, 1.0)]; }});
+    const durOptsRel = (opts.talkback_tone_durations || []).map(function(v) {{ return [v, formatDurationLabel(v, 0.5)]; }});
+    setSelectOptions(setTonePress, durOptsPress, s.talkback_tone_duration_sec, function(v) {{ return formatDurationLabel(v, 1.0); }});
+    setSelectOptions(setToneRelease, durOptsRel, s.talkback_release_tone_duration_sec, function(v) {{ return formatDurationLabel(v, 0.5); }});
+    setSelectOptions(setMuteAutoPause, opts.mute_auto_pause_timeouts || [], s.mute_auto_pause_timeout_sec, function(v) {{ return v + " seconds (Custom)"; }});
+    setSelectOptions(setAutoPauseStop, opts.auto_pause_session_timeouts || [], s.auto_pause_session_timeout_sec, function(v) {{ return v + " seconds (Custom)"; }});
+    setOsk.value = s.on_screen_keyboard ? "true" : "false";
+    setSelectOptions(setClockTime, opts.clock_time_formats || [], s.clock_time_format || "12h");
+    setSelectOptions(setClockDate, opts.clock_date_formats || [], s.clock_date_format || "YYYY-MM-DD");
+    updateDeviceCapabilitiesUi(true);
+
+    // Prompter & Whisper AI
+    const ps = data.prompter_settings || {{}};
+    setPrompterAi.value = ps.prompter_ai_enabled ? "true" : "false";
+    setPrompterLookahead.value = String(ps.prompter_lookahead_words || 12);
+    setSelectOptions(setPrompterModel, opts.whisper_models || [], ps.prompter_whisper_model || "tiny.en");
+    setPrompterFont.value = String(ps.prompter_font_size || 36);
+    setPrompterScrollMode.value = ps.prompter_scroll_mode === "autoscroll" ? "autoscroll" : "direct";
+    setPrompterSpeed.value = String(Math.round(Number(ps.prompter_autoscroll_speed || 45)));
+    renderWhisperStatus(data.whisper);
+
+    // Samba, Remote Producer, SSL, Web Users
+    renderSambaUsersList((data.samba && data.samba.users) || []);
+    renderRemoteSection(data.remote_producer);
+    renderSslSummary(data.ssl);
+    renderWebUsersList(data.web_users || []);
+  }}
+
+  async function loadAdminSettings(rescanHardware) {{
+    if (!isAdminUser()) return;
+    try {{
+      const url = rescanHardware ? "/api/admin/settings?rescan=1" : "/api/admin/settings";
+      const r = await fetch(url, {{ cache: "no-store" }});
+      const d = await r.json();
+      if (r.ok && d.ok) {{
+        populateAdminSettingsUi(d);
+        if (rescanHardware) {{
+          setSettingsFeedback(audioSettingsFeedback, "✓ Rescanned connected audio hardware.", false);
+        }}
+      }} else {{
+        setSettingsFeedback(audioSettingsFeedback, d.error || "Could not load studio settings.", true);
+      }}
+    }} catch (_e) {{
+      setSettingsFeedback(audioSettingsFeedback, "Network error loading studio settings.", true);
+    }}
+  }}
+
+  btnReloadAllSettings.addEventListener("click", function() {{ loadAdminSettings(false); }});
+  btnRescanAudio.addEventListener("click", function() {{ loadAdminSettings(true); }});
+  setInputDevice.addEventListener("change", function() {{ updateDeviceCapabilitiesUi(false); }});
+  [setBitDepth, setSampleRate, setRecordingMode, setChannels, setToneFreq, setTonePress, setToneRelease].forEach(function(el) {{
+    el.addEventListener("change", updateAudioModeAndStoragePreview);
+  }});
+
+  btnSaveAudioSettings.addEventListener("click", async function() {{
+    btnSaveAudioSettings.disabled = true;
+    setSettingsFeedback(audioSettingsFeedback, "Saving audio & recording settings...", false);
+    try {{
+      const payload = {{
+        input_device: setInputDevice.value,
+        output_device: setOutputDevice.value,
+        bit_depth: Number(setBitDepth.value),
+        sample_rate: Number(setSampleRate.value),
+        studio_mode: setRecordingMode.value === "studio",
+        channels: setRecordingMode.value === "studio" ? 2 : Number(setChannels.value),
+        input_channel: Number(setInputChannel.value),
+        talkback_tone_hz: Number(setToneFreq.value),
+        talkback_tone_duration_sec: Number(setTonePress.value),
+        talkback_release_tone_duration_sec: Number(setToneRelease.value),
+        mute_auto_pause_timeout_sec: Number(setMuteAutoPause.value),
+        auto_pause_session_timeout_sec: Number(setAutoPauseStop.value),
+        on_screen_keyboard: setOsk.value === "true",
+        clock_time_format: setClockTime.value,
+        clock_date_format: setClockDate.value
+      }};
+      const r = await fetch("/api/admin/settings/audio", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload)
+      }});
+      const d = await r.json();
+      if (r.ok && d.ok) {{
+        setSettingsFeedback(audioSettingsFeedback, "✓ " + (d.message || "Audio settings saved."), false);
+        if (d.storage && adminSettingsCache) {{
+          adminSettingsCache.storage = d.storage;
+          updateAudioModeAndStoragePreview();
+        }}
+      }} else {{
+        setSettingsFeedback(audioSettingsFeedback, d.error || "Failed to save audio settings.", true);
+      }}
+    }} catch (_e) {{
+      setSettingsFeedback(audioSettingsFeedback, "Network error saving audio settings.", true);
+    }} finally {{
+      btnSaveAudioSettings.disabled = latestIsRecording || latestIsRecordPaused;
+    }}
+  }});
+
+  setPrompterModel.addEventListener("change", async function() {{
+    try {{
+      const r = await fetch("/api/admin/whisper/status?model=" + encodeURIComponent(setPrompterModel.value), {{ cache: "no-store" }});
+      const d = await r.json();
+      if (r.ok && d.ok) renderWhisperStatus(d);
+    }} catch (_e) {{}}
+  }});
+
+  btnSavePrompterSettings.addEventListener("click", async function() {{
+    btnSavePrompterSettings.disabled = true;
+    try {{
+      const payload = {{
+        prompter_ai_enabled: setPrompterAi.value === "true",
+        prompter_lookahead_words: Number(setPrompterLookahead.value),
+        prompter_whisper_model: setPrompterModel.value,
+        prompter_font_size: Number(setPrompterFont.value),
+        prompter_scroll_mode: setPrompterScrollMode.value,
+        prompter_autoscroll_speed: Number(setPrompterSpeed.value)
+      }};
+      const r = await fetch("/api/admin/settings/prompter", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload)
+      }});
+      const d = await r.json();
+      if (r.ok && d.ok) {{
+        setSettingsFeedback(prompterSettingsFeedback, "✓ " + (d.message || "Prompter settings saved."), false);
+        if (d.whisper) renderWhisperStatus(d.whisper);
+      }} else {{
+        setSettingsFeedback(prompterSettingsFeedback, d.error || "Failed to save prompter settings.", true);
+      }}
+    }} catch (_e) {{
+      setSettingsFeedback(prompterSettingsFeedback, "Network error saving prompter settings.", true);
+    }} finally {{
+      btnSavePrompterSettings.disabled = false;
+    }}
+  }});
+
+  btnInstallWhisper.addEventListener("click", async function() {{
+    try {{
+      const r = await fetch("/api/admin/whisper/install", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ model: setPrompterModel.value }})
+      }});
+      const d = await r.json();
+      if (d.whisper) renderWhisperStatus(d.whisper);
+      setSettingsFeedback(prompterSettingsFeedback, d.ok ? d.message : (d.error || "Install failed."), !d.ok);
+    }} catch (_e) {{
+      setSettingsFeedback(prompterSettingsFeedback, "Network error starting Whisper install.", true);
+    }}
+  }});
+
+  btnCancelWhisper.addEventListener("click", async function() {{
+    try {{
+      const r = await fetch("/api/admin/whisper/cancel", {{ method: "POST" }});
+      const d = await r.json();
+      if (d.whisper) renderWhisperStatus(d.whisper);
+    }} catch (_e) {{}}
+  }});
+
+  // Samba handlers
+  async function submitSambaAction(endpoint) {{
+    const uname = (sambaUsernameInput.value || "").trim();
+    const pw = sambaPasswordInput.value || "";
+    const pw2 = sambaPasswordConfirmInput.value || "";
+    if (pw !== pw2) {{
+      setSettingsFeedback(sambaFeedback, "Passwords do not match.", true);
+      return;
+    }}
+    try {{
+      const r = await fetch(endpoint, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ username: uname, password: pw }})
+      }});
+      const d = await r.json();
+      setSettingsFeedback(sambaFeedback, d.ok ? ("✓ " + d.message) : (d.error || "Samba operation failed."), !d.ok);
+      if (d.ok) {{
+        sambaPasswordInput.value = "";
+        sambaPasswordConfirmInput.value = "";
+        renderSambaUsersList(d.users || []);
+      }}
+    }} catch (_e) {{
+      setSettingsFeedback(sambaFeedback, "Network error updating Samba users.", true);
+    }}
+  }}
+  btnSambaAdd.addEventListener("click", function() {{ submitSambaAction("/api/admin/samba/add"); }});
+  btnSambaPasswd.addEventListener("click", function() {{ submitSambaAction("/api/admin/samba/password"); }});
+  btnSambaRemove.addEventListener("click", async function() {{
+    const uname = selectedSambaUser || (sambaUsernameInput.value || "").trim();
+    if (!uname) {{
+      setSettingsFeedback(sambaFeedback, "Select a Samba user to remove first.", true);
+      return;
+    }}
+    const confirmed = await showConfirmModal(
+      "Remove Samba User",
+      "Revoke Samba share access for '" + uname + "'?",
+      "Remove User"
+    );
+    if (!confirmed) return;
+    try {{
+      const r = await fetch("/api/admin/samba/remove", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ username: uname }})
+      }});
+      const d = await r.json();
+      setSettingsFeedback(sambaFeedback, d.ok ? ("✓ " + d.message) : (d.error || "Could not remove user."), !d.ok);
+      if (d.ok) {{
+        selectedSambaUser = "";
+        sambaUsernameInput.value = "";
+        renderSambaUsersList(d.users || []);
+      }}
+    }} catch (_e) {{
+      setSettingsFeedback(sambaFeedback, "Network error removing Samba user.", true);
+    }}
+  }});
+
+  // Remote Producer & SSL handlers
+  btnCopySessionUrl.addEventListener("click", async function() {{
+    const txt = adminSessionUrl.value || "";
+    if (!txt) return;
+    try {{
+      await navigator.clipboard.writeText(txt);
+      setSettingsFeedback(remoteSettingsFeedback, "✓ Session invite URL copied to clipboard.", false);
+    }} catch (_e) {{
+      adminSessionUrl.select();
+      document.execCommand("copy");
+      setSettingsFeedback(remoteSettingsFeedback, "✓ Session invite URL copied.", false);
+    }}
+  }});
+
+  btnAdminRotateSession.addEventListener("click", async function() {{
+    try {{
+      const r = await fetch("/api/admin/remote/rotate", {{ method: "POST" }});
+      const d = await r.json();
+      if (r.ok && d.ok) {{
+        adminSessionId.textContent = "Session ID: " + d.session_id;
+        adminSessionPin.textContent = d.session_passcode;
+        adminSessionUrl.value = d.session_url || "";
+        adminQrImg.src = "/api/qr.svg?v=" + encodeURIComponent(d.session_id + "-" + Date.now());
+        setSettingsFeedback(remoteSettingsFeedback, "✓ " + d.message, false);
+      }} else {{
+        setSettingsFeedback(remoteSettingsFeedback, d.error || "Could not rotate session.", true);
+      }}
+    }} catch (_e) {{
+      setSettingsFeedback(remoteSettingsFeedback, "Network error rotating session.", true);
+    }}
+  }});
+
+  btnSaveRemoteSettings.addEventListener("click", async function() {{
+    try {{
+      const payload = {{
+        send_talent_mic: Boolean(setSendTalentMic.checked),
+        allow_project_rename: Boolean(setAllowProjectRename.checked),
+        max_login_attempts: Number(setMaxFails.value),
+        ban_minutes: Number(setBanMinutes.value),
+        trusted_proxies: setTrustedProxies.value,
+        port: Number(setServerPort.value)
+      }};
+      const r = await fetch("/api/admin/remote/settings", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload)
+      }});
+      const d = await r.json();
+      setSettingsFeedback(remoteSettingsFeedback, d.ok ? ("✓ " + d.message) : (d.error || "Could not save settings."), !d.ok);
+    }} catch (_e) {{
+      setSettingsFeedback(remoteSettingsFeedback, "Network error saving Remote Producer settings.", true);
+    }}
+  }});
+
+  btnAdminUnban.addEventListener("click", async function() {{
+    try {{
+      const r = await fetch("/api/admin/remote/unban", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{}})
+      }});
+      const d = await r.json();
+      if (r.ok && d.ok) {{
+        const rem = Array.isArray(d.banned_ips) ? d.banned_ips.length : 0;
+        btnAdminUnban.textContent = "Unlock IPs (" + rem + ")";
+        btnAdminUnban.disabled = rem === 0;
+        setSettingsFeedback(remoteSettingsFeedback, "✓ " + d.message, false);
+      }}
+    }} catch (_e) {{
+      setSettingsFeedback(remoteSettingsFeedback, "Network error clearing bans.", true);
+    }}
+  }});
+
+  async function submitSslAction(endpoint, bodyObj) {{
+    try {{
+      const r = await fetch(endpoint, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(bodyObj || {{}})
+      }});
+      const d = await r.json();
+      if (d.ssl) renderSslSummary(d.ssl);
+      setSettingsFeedback(sslFeedback, d.ok ? ("✓ " + d.message + " (Reloading TLS listener...)") : (d.error || "SSL action failed."), !d.ok);
+    }} catch (_e) {{
+      setSettingsFeedback(sslFeedback, "Network error updating SSL certificate.", true);
+    }}
+  }}
+  btnSslImport.addEventListener("click", function() {{ submitSslAction("/api/admin/ssl/import", {{}}); }});
+  btnSslRegen.addEventListener("click", async function() {{
+    const ok = await showConfirmModal(
+      "Regenerate Self-Signed Certificate",
+      "Replace the current TLS certificate with a newly generated self-signed certificate? Active connections will briefly reconnect.",
+      "Regenerate Cert"
+    );
+    if (ok) submitSslAction("/api/admin/ssl/regenerate", {{}});
+  }});
+  btnSslCustom.addEventListener("click", function() {{
+    submitSslAction("/api/admin/ssl/custom", {{
+      cert_path: (setSslCertPath.value || "").trim(),
+      key_path: (setSslKeyPath.value || "").trim()
+    }});
+  }});
+
+  // Web UI Local Logins handlers
+  async function submitWebUserAction(endpoint, includeRole) {{
+    const uname = (webUserUsernameInput.value || "").trim();
+    const pw = webUserPasswordInput.value || "";
+    const pw2 = webUserPasswordConfirmInput.value || "";
+    if (pw !== pw2) {{
+      setSettingsFeedback(webUsersFeedback, "Passwords do not match.", true);
+      return;
+    }}
+    const payload = {{ username: uname, password: pw }};
+    if (includeRole) payload.role = webUserRoleSelect.value || "admin";
+    try {{
+      const r = await fetch(endpoint, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload)
+      }});
+      const d = await r.json();
+      setSettingsFeedback(webUsersFeedback, d.ok ? ("✓ " + d.message) : (d.error || "Account update failed."), !d.ok);
+      if (d.ok) {{
+        webUserPasswordInput.value = "";
+        webUserPasswordConfirmInput.value = "";
+        renderWebUsersList(d.users || []);
+      }}
+    }} catch (_e) {{
+      setSettingsFeedback(webUsersFeedback, "Network error updating Web UI accounts.", true);
+    }}
+  }}
+  btnWebUserAdd.addEventListener("click", function() {{ submitWebUserAction("/api/admin/web-users/add", true); }});
+  btnWebUserPasswd.addEventListener("click", function() {{ submitWebUserAction("/api/admin/web-users/password", false); }});
+  btnWebUserRemove.addEventListener("click", async function() {{
+    const uname = selectedWebUser || (webUserUsernameInput.value || "").trim();
+    if (!uname) {{
+      setSettingsFeedback(webUsersFeedback, "Select a local account to remove first.", true);
+      return;
+    }}
+    const confirmed = await showConfirmModal(
+      "Remove Local Web UI Account",
+      "Remove standing Web UI access for '" + uname + "'?",
+      "Remove Account"
+    );
+    if (!confirmed) return;
+    try {{
+      const r = await fetch("/api/admin/web-users/remove", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ username: uname }})
+      }});
+      const d = await r.json();
+      setSettingsFeedback(webUsersFeedback, d.ok ? ("✓ " + d.message) : (d.error || "Could not remove account."), !d.ok);
+      if (d.ok) {{
+        selectedWebUser = "";
+        webUserUsernameInput.value = "";
+        renderWebUsersList(d.users || []);
+      }}
+    }} catch (_e) {{
+      setSettingsFeedback(webUsersFeedback, "Network error removing account.", true);
+    }}
+  }});
 
   showView(isAuthenticated);
   if (!isAuthenticated) {{

@@ -657,5 +657,327 @@ class TestPrompterStylesAndGlyphPackages(unittest.TestCase):
         self.assertIn("fc-list", launcher)
 
 
+class TestAdminWebSettingsAPI(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.storage_dir = base / "storage"
+        self.etc_dir = base / "etc"
+        self.cfg = ConfigManager(storage_dir=str(self.storage_dir), etc_config_dir=str(self.etc_dir))
+        self.cfg.settings.project_name = "AdminTest"
+        self.cfg.save()
+        self.engine = AudioEngine(simulate_if_empty=True)
+        self.settings_changed_count = 0
+        self.server = RemoteProducerServer(
+            audio_engine=self.engine,
+            config_manager=self.cfg,
+            on_settings_changed=self._on_settings_changed,
+            host="127.0.0.1",
+            port=0,
+            runtime_dir=base / "runtime",
+        )
+        ok = self.server.start(port=0)
+        self.assertTrue(ok)
+        self.base_url = f"https://127.0.0.1:{self.server.port}"
+        self.ssl_ctx = ssl._create_unverified_context()
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=self.ssl_ctx),
+        )
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.engine.stop_monitoring()
+        self._tmp.cleanup()
+
+    def _on_settings_changed(self) -> None:
+        self.settings_changed_count += 1
+
+    def _req(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        token: str | None = None,
+    ) -> tuple[int, dict]:
+        headers = {
+            "Origin": self.base_url,
+            "Sec-Fetch-Site": "same-origin",
+        }
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="ignore")
+            try:
+                return exc.code, json.loads(raw)
+            except Exception:
+                return exc.code, {"raw": raw}
+
+    def _req_html(self, path: str, token: str | None = None) -> tuple[int, str]:
+        headers = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(f"{self.base_url}{path}", headers=headers, method="GET")
+        with self.opener.open(req, timeout=5) as resp:
+            return resp.status, resp.read().decode("utf-8")
+
+    def test_admin_settings_rbac_and_html_menus(self) -> None:
+        ok, _ = self.server.web_user_manager.add_user("studioadmin", "adminPass123", role="admin")
+        self.assertTrue(ok)
+        ok, _ = self.server.web_user_manager.add_user("staffprod", "prodPass123", role="producer")
+        self.assertTrue(ok)
+
+        # Unauthenticated -> 401
+        st, _ = self._req("GET", "/api/admin/settings")
+        self.assertEqual(st, 401)
+
+        # Session guest -> 403
+        st, g_login = self._req(
+            "POST",
+            "/api/login",
+            {"session_id": self.server.session.session_id, "password": self.server.session.session_passcode},
+        )
+        self.assertEqual(st, 200)
+        st, _ = self._req("GET", "/api/admin/settings", token=g_login["auth_token"])
+        self.assertEqual(st, 403)
+
+        # Standing non-admin producer -> 403
+        st, p_login = self._req(
+            "POST",
+            "/api/login",
+            {"login_mode": "local", "username": "staffprod", "password": "prodPass123"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(p_login["role"], "producer")
+        st, _ = self._req("GET", "/api/admin/settings", token=p_login["auth_token"])
+        self.assertEqual(st, 403)
+
+        # Admin -> 200 with all settings sections
+        st, a_login = self._req(
+            "POST",
+            "/api/login",
+            {"login_mode": "local", "username": "studioadmin", "password": "adminPass123"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(a_login["role"], "admin")
+        admin_tok = a_login["auth_token"]
+
+        st, payload = self._req("GET", "/api/admin/settings", token=admin_tok)
+        self.assertEqual(st, 200)
+        self.assertTrue(payload["ok"])
+        for key in (
+            "audio_settings",
+            "devices",
+            "options",
+            "storage",
+            "prompter_settings",
+            "whisper",
+            "samba",
+            "remote_producer",
+            "ssl",
+            "web_users",
+        ):
+            self.assertIn(key, payload)
+
+        # HTML page renders all 5 settings sub-tabs and injects admin role
+        st_html, html = self._req_html("/", token=admin_tok)
+        self.assertEqual(st_html, 200)
+        for token_str in (
+            'id="nav-tab-settings"',
+            'id="panel-settings"',
+            'id="subtab-audio"',
+            'id="subtab-prompter"',
+            'id="subtab-samba"',
+            'id="subtab-remote"',
+            'id="subtab-webusers"',
+            'id="confirm-dialog"',
+            'let authRole = "admin";',
+        ):
+            self.assertIn(token_str, html)
+
+    def test_admin_settings_audio_prompter_samba_remote_and_web_users(self) -> None:
+        ok, _ = self.server.web_user_manager.add_user("rootadmin", "superPass123", role="admin")
+        self.assertTrue(ok)
+        st, a_login = self._req(
+            "POST",
+            "/api/login",
+            {"login_mode": "local", "username": "rootadmin", "password": "superPass123"},
+        )
+        self.assertEqual(st, 200)
+        tok = a_login["auth_token"]
+
+        # 1. Audio & Recording settings
+        st, res = self._req(
+            "POST",
+            "/api/admin/settings/audio",
+            {
+                "bit_depth": 24,
+                "sample_rate": 48000,
+                "studio_mode": True,
+                "channels": 1,  # forced to 2 by studio_mode
+                "talkback_tone_hz": 440.0,
+                "talkback_tone_duration_sec": 0.75,
+                "talkback_release_tone_duration_sec": 0.25,
+                "mute_auto_pause_timeout_sec": 60.0,
+                "auto_pause_session_timeout_sec": 900.0,
+                "on_screen_keyboard": False,
+                "clock_time_format": "24h",
+                "clock_date_format": "DD MMM YYYY",
+            },
+            token=tok,
+        )
+        self.assertEqual(st, 200, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.cfg.settings.bit_depth, 24)
+        self.assertEqual(self.cfg.settings.sample_rate, 48000)
+        self.assertTrue(self.cfg.settings.studio_mode)
+        self.assertEqual(self.cfg.settings.channels, 2)
+        self.assertEqual(self.cfg.settings.talkback_tone_hz, 440.0)
+        self.assertEqual(self.cfg.settings.talkback_tone_duration_sec, 0.75)
+        self.assertEqual(self.cfg.settings.talkback_release_tone_duration_sec, 0.25)
+        self.assertEqual(self.cfg.settings.mute_auto_pause_timeout_sec, 60.0)
+        self.assertEqual(self.cfg.settings.auto_pause_session_timeout_sec, 900.0)
+        self.assertFalse(self.cfg.settings.on_screen_keyboard)
+        self.assertEqual(self.cfg.settings.clock_time_format, "24h")
+        self.assertEqual(self.cfg.settings.clock_date_format, "DD MMM YYYY")
+        self.assertGreaterEqual(self.settings_changed_count, 1)
+
+        # Invalid audio bit depth -> 400
+        st, _ = self._req("POST", "/api/admin/settings/audio", {"bit_depth": 12}, token=tok)
+        self.assertEqual(st, 400)
+
+        # 2. Prompter & Whisper AI settings
+        st, res = self._req(
+            "POST",
+            "/api/admin/settings/prompter",
+            {
+                "prompter_ai_enabled": True,
+                "prompter_lookahead_words": 16,
+                "prompter_whisper_model": "base.en",
+                "prompter_font_size": 48,
+                "prompter_scroll_mode": "autoscroll",
+                "prompter_autoscroll_speed": 70,
+            },
+            token=tok,
+        )
+        self.assertEqual(st, 200, res)
+        self.assertTrue(self.cfg.settings.prompter_ai_enabled)
+        self.assertEqual(self.cfg.settings.prompter_lookahead_words, 16)
+        self.assertEqual(self.cfg.settings.prompter_whisper_model, "base.en")
+        self.assertEqual(self.cfg.settings.prompter_font_size, 48)
+        self.assertEqual(self.cfg.settings.prompter_scroll_mode, "autoscroll")
+        self.assertEqual(self.cfg.settings.prompter_autoscroll_speed, 70.0)
+
+        st, ws = self._req("GET", "/api/admin/whisper/status?model=base.en", token=tok)
+        self.assertEqual(st, 200)
+        self.assertTrue(ws["ok"])
+        self.assertEqual(ws["model"], "base.en")
+
+        # 3. Samba Share user administration
+        st, res = self._req(
+            "POST",
+            "/api/admin/samba/add",
+            {"username": "engineer1", "password": "smbPass99"},
+            token=tok,
+        )
+        self.assertEqual(st, 200, res)
+        self.assertIn("engineer1", res["users"])
+
+        st, res = self._req(
+            "POST",
+            "/api/admin/samba/password",
+            {"username": "engineer1", "password": "newSmbPass99"},
+            token=tok,
+        )
+        self.assertEqual(st, 200, res)
+
+        st, res = self._req(
+            "POST",
+            "/api/admin/samba/remove",
+            {"username": "engineer1"},
+            token=tok,
+        )
+        self.assertEqual(st, 200, res)
+        self.assertNotIn("engineer1", res["users"])
+
+        # 4. Remote Producer privacy, Fail2Ban, rotation & unban
+        old_sid = self.server.session.session_id
+        st, res = self._req(
+            "POST",
+            "/api/admin/remote/settings",
+            {
+                "send_talent_mic": False,
+                "allow_project_rename": True,
+                "max_login_attempts": 7,
+                "ban_minutes": 20,
+                "trusted_proxies": "127.0.0.1, ::1, 10.0.0.0/8",
+            },
+            token=tok,
+        )
+        self.assertEqual(st, 200, res)
+        self.assertFalse(self.engine.talent_mic_send_enabled)
+        self.assertTrue(self.cfg.settings.remote_producer_allow_project_rename)
+        self.assertEqual(self.cfg.settings.remote_producer_max_login_attempts, 7)
+        self.assertEqual(self.cfg.settings.remote_producer_ban_duration_sec, 1200)
+        self.assertEqual(self.server.rate_limiter.max_attempts, 7)
+
+        st, rot = self._req("POST", "/api/admin/remote/rotate", {}, token=tok)
+        self.assertEqual(st, 200, rot)
+        self.assertNotEqual(rot["session_id"], old_sid)
+
+        # Trigger a ban for a dummy IP and verify unban endpoint clears it
+        for _ in range(7):
+            self.server.rate_limiter.record_failure("203.0.113.55")
+        self.assertTrue(len(self.server.rate_limiter.get_banned_summary()) >= 1)
+        st, unban = self._req("POST", "/api/admin/remote/unban", {}, token=tok)
+        self.assertEqual(st, 200, unban)
+        self.assertGreaterEqual(unban["cleared"], 1)
+        self.assertEqual(unban["banned_ips"], [])
+
+        # 5. Web UI local logins & last-admin lockout protection
+        st, res = self._req(
+            "POST",
+            "/api/admin/web-users/remove",
+            {"username": "rootadmin"},
+            token=tok,
+        )
+        self.assertEqual(st, 400)
+        self.assertIn("last remaining administrator", res["error"].lower())
+
+        st, res = self._req(
+            "POST",
+            "/api/admin/web-users/add",
+            {"username": "helper1", "password": "helperPass123", "role": "producer"},
+            token=tok,
+        )
+        self.assertEqual(st, 200, res)
+        self.assertTrue(any(u["username"] == "helper1" and u["role"] == "producer" for u in res["users"]))
+
+        st, res = self._req(
+            "POST",
+            "/api/admin/web-users/password",
+            {"username": "helper1", "password": "helperPass456"},
+            token=tok,
+        )
+        self.assertEqual(st, 200, res)
+
+        st, res = self._req(
+            "POST",
+            "/api/admin/web-users/remove",
+            {"username": "helper1"},
+            token=tok,
+        )
+        self.assertEqual(st, 200, res)
+        self.assertFalse(any(u["username"] == "helper1" for u in res["users"]))
+
+
 if __name__ == "__main__":
     unittest.main()

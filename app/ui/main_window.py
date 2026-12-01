@@ -948,6 +948,8 @@ class MainWindow(QMainWindow):
             self.remote_producer_server.status_provider = self._build_remote_producer_extra_status
             self.remote_producer_server.on_project_name_changed = self._on_remote_project_name_changed_threadsafe
             self.remote_producer_server.on_script_updated = self._on_remote_script_updated_threadsafe
+            self.remote_producer_server.on_settings_changed = self._on_remote_settings_changed_threadsafe
+            self.remote_producer_server.samba_manager = self.samba_manager
         else:
             self.remote_producer_server = RemoteProducerServer(
                 audio_engine=self.audio_engine,
@@ -956,6 +958,8 @@ class MainWindow(QMainWindow):
                 status_provider=self._build_remote_producer_extra_status,
                 on_project_name_changed=self._on_remote_project_name_changed_threadsafe,
                 on_script_updated=self._on_remote_script_updated_threadsafe,
+                on_settings_changed=self._on_remote_settings_changed_threadsafe,
+                samba_manager=self.samba_manager,
             )
             if getattr(self.config_manager.settings, "remote_producer_enabled", False):
                 self.remote_producer_server.start(
@@ -1971,6 +1975,18 @@ class MainWindow(QMainWindow):
         self._update_project_name_label()
         self._update_filename_preview()
         self._refresh_recordings_list()
+
+    def _on_remote_settings_changed_threadsafe(self) -> None:
+        QTimer.singleShot(0, self._handle_remote_settings_changed_ui)
+
+    def _handle_remote_settings_changed_ui(self) -> None:
+        if not self.audio_engine.is_recording and not self.audio_engine.is_playing:
+            self._sync_hardware_state()
+        self._refresh_recordings_list()
+        self._refresh_clock_display(force=True)
+        self._refresh_transport_styles()
+        if self._prompter_dialog is not None and self._prompter_dialog.isVisible():
+            self._prompter_dialog.reload_prompter_settings()
 
     def _on_rename_recording_clicked(self) -> None:
         if self.audio_engine.is_recording:
