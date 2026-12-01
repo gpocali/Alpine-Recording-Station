@@ -386,6 +386,7 @@ class TestSessionCli(unittest.TestCase):
             "install.sh",
             "config/alpine-recorder",
             "config/alpine-recorder.initd",
+            "config/motd",
             "config/xinitrc",
         ):
             raw = (repo_root / rel).read_bytes()
@@ -395,6 +396,30 @@ class TestSessionCli(unittest.TestCase):
         self.assertIn("app/session_cli.py", install_text)
         self.assertIn('lbu include "${APP_DEST}/app/session_cli.py"', install_text)
         self.assertIn('lbu exclude "${ETC_CONFIG_DIR}/runtime"', install_text)
+        self.assertIn('cp "${SCRIPT_DIR}/config/motd" /etc/motd', install_text)
+        self.assertIn("lbu include /etc/motd", install_text)
+
+        motd_text = (repo_root / "config" / "motd").read_text(encoding="utf-8")
+        for expected in (
+            "Alpine Recording Station",
+            "/storage/",
+            r"\\<IP>\storage",
+            "alpine-recorder",
+            "VT7",
+            "samba",
+            "alsa",
+            "8443",
+            "/var/log/alpine-recorder.log",
+            "status",
+            "session",
+            "user",
+            "install-whisper",
+            "doctor",
+            "sayo-test",
+            "fix-packages",
+            "recover",
+        ):
+            self.assertIn(expected, motd_text, f"Missing '{expected}' in config/motd")
 
         launcher_text = (repo_root / "config" / "alpine-recorder").read_text(encoding="utf-8")
         self.assertIn("session|web-session|session-key)", launcher_text)

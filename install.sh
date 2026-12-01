@@ -412,6 +412,13 @@ cp "${SCRIPT_DIR}/config/alpine-recorder.initd" /etc/init.d/alpine-recorder
 chmod +x /etc/init.d/alpine-recorder
 log_ok "Installed /etc/init.d/alpine-recorder post-boot OpenRC service."
 
+# Install SSH / console Message of the Day (/etc/motd)
+if [ -f /etc/motd ] && [ ! -f /etc/motd.orig ] && ! grep -q "Alpine Recording Station" /etc/motd; then
+    cp /etc/motd /etc/motd.orig
+fi
+cp "${SCRIPT_DIR}/config/motd" /etc/motd
+log_ok "Installed /etc/motd with SSH login commands, storage, and service info."
+
 # -----------------------------------------------------------------------------
 # 8. Enable OpenRC System Services
 # -----------------------------------------------------------------------------
@@ -468,6 +475,7 @@ if command -v lbu >/dev/null 2>&1; then
     lbu include /root/.config/openbox 2>/dev/null || true
     lbu include /usr/local/bin/alpine-recorder 2>/dev/null || true
     lbu include /etc/init.d/alpine-recorder 2>/dev/null || true
+    lbu include /etc/motd 2>/dev/null || true
     lbu include "${LOCAL_STORAGE_SCRIPT}" 2>/dev/null || true
     lbu include /etc/inittab 2>/dev/null || true
 

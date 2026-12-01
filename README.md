@@ -171,6 +171,7 @@ alpine-recorder recover       # Emergency recovery: stop Xorg, clean tty1 config
 - [`install.sh`](install.sh) — Idempotent Alpine Linux installer, updater, legacy `tty1` recovery, and LBU registration script.
 - [`config/alpine-recorder`](config/alpine-recorder) — Standalone CLI launcher, VT7 service supervisor with crash-loop protection, log viewer, and hardware diagnostic utility (`/usr/local/bin/alpine-recorder`).
 - [`config/alpine-recorder.initd`](config/alpine-recorder.initd) — OpenRC service script (`/etc/init.d/alpine-recorder`) that starts the kiosk on VT7 after boot completes.
+- [`config/motd`](config/motd) — SSH and console Message of the Day (`/etc/motd`) displaying available `alpine-recorder` commands, `/storage` & Samba share locations, and service/log details.
 - [`config/smb.conf.template`](config/smb.conf.template) — Samba share configuration for `/storage` with shared read/write/delete file masking.
 - [`config/openbox-rc.xml`](config/openbox-rc.xml) — Minimal Openbox window manager configuration for fullscreen kiosk display.
 - [`config/xinitrc`](config/xinitrc) — X11 startup script disabling screen blanking/DPMS, logging output to `/var/log/alpine-recorder.log`, and guarding against rapid crash loops.

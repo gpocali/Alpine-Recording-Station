@@ -1,0 +1,35 @@
+=============================================================================
+  Alpine Recording Station
+=============================================================================
+
+Storage & Paths:
+  Recordings:       /storage/<ProjectName>/
+  Samba Share:      \\<IP>\storage  (config: /etc/samba/smb.conf)
+  App & Config:     /opt/alpine-recorder  |  /etc/alpine-recorder/
+  SSL Cert Drop-in: /storage/ssl/ (server.crt + server.key)
+  Whisper Models:   /storage/.alpine-recorder/whisper/
+
+Services & Logs:
+  Kiosk Service:    alpine-recorder  (OpenRC on VT7 / Ctrl+Alt+F7; console tty1)
+  System Services:  samba, alsa, local  (rc-service <name> status|restart)
+  Remote Producer:  https://<IP>:8443/  (when enabled; see 'session' command)
+  Logs:             /var/log/alpine-recorder.log
+                    /var/log/alpine-recorder-xorg.log
+
+Available Commands (alpine-recorder <command>):
+  status            Service status, PIDs, Remote Producer summary & recent logs
+  start|stop|restart  Control the VT7 kiosk OpenRC service
+  run [--vt N]      Launch X11 & recorder UI in foreground with console output
+  enable|disable    Enable or disable automatic startup at boot
+  session [cmd]     Remote Producer session ID, PIN, URL & terminal QR
+                    (status|enable|disable|rotate|unban; --url|--pin|--key|--json)
+  user [cmd]        Manage local Web UI logins (add|passwd|remove|list)
+  install-whisper   Build whisper-cli & download GGML model (--model tiny.en)
+  logs              View recent application and Xorg log output
+  doctor            Run X11, PyQt6, ALSA, SayoDevice & /storage diagnostics
+  sayo-test         Probe SayoDevice 1x4P (VID 0x8089) & cycle button LEDs
+  fix-packages      Restore & cache missing X11/PyQt6 packages for reboots
+  recover           Emergency recovery: stop Xorg, restore & switch to tty1
+  help              Show full command usage
+
+=============================================================================
