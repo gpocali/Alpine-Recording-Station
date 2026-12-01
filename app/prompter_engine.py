@@ -2316,6 +2316,27 @@ def format_whisper_doctor_report(
     return (level, lines)
 
 
+def _format_cli_progress_bar(
+    pct: int,
+    elapsed_sec: float,
+    spinner_char: str,
+    msg: str,
+    term_width: int = 100,
+) -> str:
+    """Format a single-line terminal status bar with percentage, elapsed time, and spinner."""
+    clamped = max(0, min(100, int(pct)))
+    bar_width = 24
+    filled = int(round((clamped / 100.0) * bar_width))
+    bar = ("#" * filled) + ("-" * (bar_width - filled))
+    mins, secs = divmod(max(0, int(elapsed_sec)), 60)
+    prefix = f"[{bar}] {clamped:3d}% | {mins:02d}:{secs:02d} | {spinner_char} "
+    max_msg_len = max(12, int(term_width) - len(prefix) - 1)
+    clean_msg = " ".join((msg or "").split())
+    if len(clean_msg) > max_msg_len:
+        clean_msg = clean_msg[: max_msg_len - 3] + "..."
+    return f"{prefix}{clean_msg}"
+
+
 def run_whisper_installer_cli(argv: Optional[List[str]] = None) -> int:
     """CLI entrypoint: python3 -m app.prompter_engine install-whisper|status|doctor."""
     import argparse
@@ -2380,24 +2401,76 @@ def run_whisper_installer_cli(argv: Optional[List[str]] = None) -> int:
         print(f"Vulkan:    {vk.get('detail')}")
         return 0 if info.get("available") else 1
 
-    last_msg = [""]
+    is_tty = bool(hasattr(sys.stdout, "isatty") and sys.stdout.isatty())
+    start_mono = time.monotonic()
+    state_lock = threading.Lock()
+    state: Dict[str, Any] = {"pct": 0, "msg": "Starting Whisper AI setup...", "last_plain": ""}
+    stop_spinner = threading.Event()
+    spinner_frames = "|/-\\"
+
+    def _render_tty(frame_idx: int) -> None:
+        with state_lock:
+            pct = int(state["pct"])
+            msg = str(state["msg"])
+        cols = shutil.get_terminal_size((100, 24)).columns
+        line = _format_cli_progress_bar(
+            pct=pct,
+            elapsed_sec=time.monotonic() - start_mono,
+            spinner_char=spinner_frames[frame_idx % len(spinner_frames)],
+            msg=msg,
+            term_width=cols,
+        )
+        sys.stdout.write(f"\r\033[K{line}")
+        sys.stdout.flush()
+
+    def _spinner_loop() -> None:
+        idx = 0
+        while not stop_spinner.wait(0.4):
+            _render_tty(idx)
+            idx += 1
 
     def _cb(pct: int, msg: str) -> None:
-        if msg != last_msg[0]:
-            print(f"[{pct:3d}%] {msg}", flush=True)
-            last_msg[0] = msg
+        with state_lock:
+            state["pct"] = max(0, min(100, int(pct)))
+            state["msg"] = str(msg)
+            changed = msg != state["last_plain"]
+            if changed:
+                state["last_plain"] = msg
+        if is_tty:
+            _render_tty(0)
+        elif changed:
+            mins, secs = divmod(int(time.monotonic() - start_mono), 60)
+            print(f"[{int(pct):3d}%] ({mins:02d}:{secs:02d}) {msg}", flush=True)
 
-    ok, detail = install_whisper_all(
-        model_name=args.model,
-        storage_dir=storage_p,
-        on_progress=_cb,
-        enable_vulkan=args.enable_vulkan,
-        force_rebuild=bool(args.rebuild),
-    )
+    spinner_thread: Optional[threading.Thread] = None
+    if is_tty:
+        _render_tty(0)
+        spinner_thread = threading.Thread(
+            target=_spinner_loop, daemon=True, name="WhisperCliStatusBar"
+        )
+        spinner_thread.start()
+
+    try:
+        ok, detail = install_whisper_all(
+            model_name=args.model,
+            storage_dir=storage_p,
+            on_progress=_cb,
+            enable_vulkan=args.enable_vulkan,
+            force_rebuild=bool(args.rebuild),
+        )
+    finally:
+        stop_spinner.set()
+        if spinner_thread is not None:
+            spinner_thread.join(timeout=1.0)
+        if is_tty:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+
+    mins, secs = divmod(int(time.monotonic() - start_mono), 60)
     if ok:
-        print(f"[OK] {detail}")
+        print(f"[OK] ({mins:02d}:{secs:02d}) {detail}")
         return 0
-    print(f"[FAIL] {detail}", file=sys.stderr)
+    print(f"[FAIL] ({mins:02d}:{secs:02d}) {detail}", file=sys.stderr)
     return 1
 
 

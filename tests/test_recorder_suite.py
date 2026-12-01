@@ -4052,6 +4052,19 @@ class TestWhisperRealtimeOptimizations(unittest.TestCase):
         self.assertTrue(any("--rebuild" in ln for ln in lines_warn))
         self.assertTrue(any("tiny.en-q5_1" in ln for ln in lines_warn))
 
+        # 5. CLI progress bar formatting (percentage, elapsed timer, spinner, truncation)
+        from app.prompter_engine import _format_cli_progress_bar
+
+        bar_line = _format_cli_progress_bar(
+            pct=50,
+            elapsed_sec=125.4,
+            spinner_char="/",
+            msg="Compiling (Native SIMD + Vulkan iGPU) [42%]: Building CXX object ggml-vulkan.cpp.o",
+            term_width=80,
+        )
+        self.assertIn("[############------------]  50% | 02:05 | / ", bar_line)
+        self.assertLessEqual(len(bar_line), 80)
+
 
 if __name__ == "__main__":
     unittest.main()
