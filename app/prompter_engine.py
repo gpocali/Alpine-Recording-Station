@@ -1981,38 +1981,81 @@ def install_whisper_cli_binary(
                 )
             if cancel_event is not None and cancel_event.is_set():
                 return (False, "Installation cancelled.", bdir)
+
+            # Vulkan builds compile hundreds of SPIR-V shaders + large C++ templates;
+            # cap parallelism to 2 jobs to avoid RAM exhaustion & thermal throttling on fanless CPUs.
+            jobs = str(max(1, min(2 if use_vk else 4, os.cpu_count() or 2)))
+            build_timeout_sec = 2400 if use_vk else 1200
+            est_label = "~5–15 min on low-power CPUs — compiling Vulkan shaders" if use_vk else "~1–3 min"
             if on_progress:
-                on_progress(68, f"Compiling whisper-server & whisper-cli ({mode_label}, ~1–2 min)...")
-            jobs = str(max(1, min(4, os.cpu_count() or 2)))
-            bld_proc = subprocess.run(
-                [
-                    cmake_bin,
-                    "--build",
-                    str(bdir),
-                    "--target",
-                    "whisper-server",
-                    "whisper-cli",
-                    "-j",
-                    jobs,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=600,
-                check=False,
-            )
-            if bld_proc.returncode != 0:
-                # Retry building just whisper-cli if whisper-server target name differs
-                bld_cli = subprocess.run(
-                    [cmake_bin, "--build", str(bdir), "--target", "whisper-cli", "-j", jobs],
-                    capture_output=True,
+                on_progress(68, f"Compiling whisper-server & whisper-cli ({mode_label}, {est_label})...")
+
+            cmake_pct_re = re.compile(r"\[\s*(\d{1,3})%\]\s*(.*)")
+
+            def _run_build_cmd(targets: List[str]) -> Tuple[int, str]:
+                cmd = [cmake_bin, "--build", str(bdir), "--target", *targets, "-j", jobs]
+                tail_lines: List[str] = []
+                deadline = time.monotonic() + build_timeout_sec
+                last_emit = 0.0
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
                     text=True,
-                    timeout=600,
-                    check=False,
+                    bufsize=1,
                 )
-                if bld_cli.returncode != 0:
+                try:
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if line:
+                            tail_lines.append(line)
+                            if len(tail_lines) > 40:
+                                tail_lines.pop(0)
+                        if cancel_event is not None and cancel_event.is_set():
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=3.0)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                            return (-1, "Installation cancelled.")
+                        if time.monotonic() > deadline:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=3.0)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                            return (-2, f"Build timed out after {build_timeout_sec}s.")
+                        if on_progress and line:
+                            now = time.monotonic()
+                            m = cmake_pct_re.match(line)
+                            if m and (now - last_emit >= 1.5 or int(m.group(1)) == 100):
+                                sub_pct = max(0, min(100, int(m.group(1))))
+                                mapped_pct = 68 + int(sub_pct * 0.28)
+                                detail = m.group(2)[:72]
+                                on_progress(mapped_pct, f"Compiling ({mode_label}) [{sub_pct}%]: {detail}")
+                                last_emit = now
+                    rc = proc.wait(timeout=10.0)
+                    return (rc, "\n".join(tail_lines))
+                except Exception as exc:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    return (-3, str(exc))
+
+            rc_bld, out_bld = _run_build_cmd(["whisper-server", "whisper-cli"])
+            if rc_bld != 0:
+                if cancel_event is not None and cancel_event.is_set():
+                    return (False, "Installation cancelled.", bdir)
+                if rc_bld == -2:
+                    return (False, f"whisper.cpp build ({mode_label}): {out_bld}", bdir)
+                # Retry building just whisper-cli if whisper-server target name differs
+                rc_cli, out_cli = _run_build_cmd(["whisper-cli"])
+                if rc_cli != 0:
                     return (
                         False,
-                        f"whisper.cpp build ({mode_label}) failed: {_extract_error_tail(bld_proc.stderr, bld_proc.stdout)}",
+                        f"whisper.cpp build ({mode_label}) failed: {_extract_error_tail(out_bld, out_cli)}",
                         bdir,
                     )
             return (True, mode_label, bdir)
