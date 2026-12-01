@@ -1839,9 +1839,9 @@ def install_whisper_cli_binary(
     apk_bin = shutil.which("apk")
     if apk_bin:
         if on_progress:
-            on_progress(15, "Installing Alpine C++ build tools (git, cmake, make, g++)...")
+            on_progress(15, "Installing Alpine C++ build tools (git, cmake, make, g++, pkgconf)...")
         subprocess.run(
-            [apk_bin, "add", "git", "cmake", "make", "g++", "linux-headers"],
+            [apk_bin, "add", "git", "cmake", "make", "g++", "linux-headers", "pkgconf"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -1851,7 +1851,7 @@ def install_whisper_cli_binary(
             icd_pkg = str(vk_probe.get("icd_package") or "")
             if icd_pkg:
                 vk_runtime_pkgs.append(icd_pkg)
-            vk_build_pkgs = ["vulkan-headers", "vulkan-loader-dev", "shaderc"]
+            vk_build_pkgs = ["vulkan-headers", "vulkan-loader-dev", "shaderc", "glslang"]
             if on_progress:
                 on_progress(
                     22,
@@ -1863,6 +1863,15 @@ def install_whisper_cli_binary(
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
+            if vk_res.returncode != 0:
+                # Retry without optional glslang if not present in this Alpine release
+                vk_build_pkgs = ["vulkan-headers", "vulkan-loader-dev", "shaderc"]
+                vk_res = subprocess.run(
+                    [apk_bin, "add", *vk_runtime_pkgs, *vk_build_pkgs],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
             if vk_res.returncode == 0 and shutil.which("glslc"):
                 vulkan_ready = True
                 # Cache Vulkan runtime packages for diskless Alpine reboot persistence
@@ -1916,6 +1925,17 @@ def install_whisper_cli_binary(
         if cancel_event is not None and cancel_event.is_set():
             return (False, "Installation cancelled.", None)
 
+        def _extract_error_tail(stderr_text: str, stdout_text: str = "") -> str:
+            combined = (stderr_text or "").strip() or (stdout_text or "").strip()
+            if not combined:
+                return "no output"
+            # Jump straight to the first CMake Error / error: line so deprecation warnings don't hide it
+            for marker in ("CMake Error", "Could NOT find", "error:", "fatal error:"):
+                pos = combined.find(marker)
+                if pos >= 0:
+                    return combined[pos : pos + 500].strip()
+            return combined[-500:].strip()
+
         def _configure_and_build(use_vk: bool) -> Tuple[bool, str, Path]:
             bdir = src_dir / ("build_vk" if use_vk else "build_cpu")
             mode_label = "Native SIMD + Vulkan iGPU" if use_vk else "Native CPU SIMD"
@@ -1923,6 +1943,7 @@ def install_whisper_cli_binary(
                 on_progress(48, f"Configuring whisper.cpp ({mode_label})...")
             cfg_cmd = [
                 cmake_bin,
+                "-Wno-dev",
                 "-B",
                 str(bdir),
                 "-S",
@@ -1935,6 +1956,10 @@ def install_whisper_cli_binary(
                 "-DGGML_NATIVE=ON",
                 f"-DGGML_VULKAN={'ON' if use_vk else 'OFF'}",
             ]
+            if use_vk:
+                glslc_path = shutil.which("glslc")
+                if glslc_path:
+                    cfg_cmd.append(f"-DVulkan_GLSLC_EXECUTABLE={glslc_path}")
             cfg_proc = subprocess.run(
                 cfg_cmd,
                 capture_output=True,
@@ -1945,7 +1970,7 @@ def install_whisper_cli_binary(
             if cfg_proc.returncode != 0:
                 return (
                     False,
-                    f"CMake configure ({mode_label}) failed: {(cfg_proc.stderr or '').strip()[:200]}",
+                    f"CMake configure ({mode_label}) failed: {_extract_error_tail(cfg_proc.stderr, cfg_proc.stdout)}",
                     bdir,
                 )
             if cancel_event is not None and cancel_event.is_set():
@@ -1981,7 +2006,7 @@ def install_whisper_cli_binary(
                 if bld_cli.returncode != 0:
                     return (
                         False,
-                        f"whisper.cpp build ({mode_label}) failed: {(bld_proc.stderr or '').strip()[:200]}",
+                        f"whisper.cpp build ({mode_label}) failed: {_extract_error_tail(bld_proc.stderr, bld_proc.stdout)}",
                         bdir,
                     )
             return (True, mode_label, bdir)
