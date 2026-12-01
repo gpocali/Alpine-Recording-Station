@@ -121,8 +121,10 @@ BASE_PKGS="
     xf86-input-evdev
     xf86-video-fbdev
     mesa-dri-gallium
-    ttf-dejavu
     fontconfig
+    font-cursor-misc
+    font-misc-misc
+    font-alias
     libxkbcommon-x11
     xcb-util-wm
     xcb-util-image
@@ -167,13 +169,25 @@ if command -v apk >/dev/null 2>&1; then
     # Never use --no-cache here: diskless Alpine relies on cached .apk archives at boot
     # shellcheck disable=SC2086
     apk add $BASE_PKGS $ARCH_PKGS
-    # Install qt6-qtbase-x11 and X11 cursor packages if available on this Alpine release
+    # Install DejaVu glyph fonts (font-dejavu on Alpine 3.17+, ttf-dejavu fallback on older releases)
+    FONT_PKGS_INSTALLED=""
+    if apk add font-dejavu 2>/dev/null; then
+        FONT_PKGS_INSTALLED="font-dejavu"
+    elif apk add ttf-dejavu 2>/dev/null; then
+        FONT_PKGS_INSTALLED="ttf-dejavu"
+    fi
+    # Install optional Qt6 X11, cursor, icon, and extra Unicode symbol glyph packages if available
     OPT_PKGS_INSTALLED=""
-    for opt_pkg in qt6-qtbase-x11 xsetroot font-cursor-misc libxcursor xcursor-themes adwaita-icon-theme; do
+    for opt_pkg in qt6-qtbase-x11 xsetroot libxcursor adwaita-icon-theme font-noto-symbols; do
         if apk add "$opt_pkg" 2>/dev/null; then
             OPT_PKGS_INSTALLED="${OPT_PKGS_INSTALLED} ${opt_pkg}"
         fi
     done
+
+    # Rebuild fontconfig glyph cache so Qt6/X11 immediately see all installed fonts
+    if command -v fc-cache >/dev/null 2>&1; then
+        fc-cache -f 2>/dev/null || true
+    fi
 
     # Sync /etc/apk/cache and mirror required .apk packages into /storage/.alpine-recorder/apk-cache
     apk cache sync 2>/dev/null || apk cache download 2>/dev/null || true
@@ -183,7 +197,11 @@ if command -v apk >/dev/null 2>&1; then
     if ! ls "${APK_CACHE_DIR}"/*.apk >/dev/null 2>&1; then
         log_info "Caching required .apk archives into ${APK_CACHE_DIR} for offline reboot recovery..."
         # shellcheck disable=SC2086
-        apk fetch --recursive -o "${APK_CACHE_DIR}" $BASE_PKGS $ARCH_PKGS $OPT_PKGS_INSTALLED 2>/dev/null || true
+        apk fetch --recursive -o "${APK_CACHE_DIR}" $BASE_PKGS $ARCH_PKGS $FONT_PKGS_INSTALLED $OPT_PKGS_INSTALLED 2>/dev/null || true
+    elif ! ls "${APK_CACHE_DIR}"/*dejavu*.apk >/dev/null 2>&1 || ! ls "${APK_CACHE_DIR}"/font-cursor-misc*.apk >/dev/null 2>&1; then
+        log_info "Updating cached font/glyph .apk archives in ${APK_CACHE_DIR}..."
+        # shellcheck disable=SC2086
+        apk fetch --recursive -o "${APK_CACHE_DIR}" fontconfig font-cursor-misc font-misc-misc font-alias $FONT_PKGS_INSTALLED $OPT_PKGS_INSTALLED 2>/dev/null || true
     fi
     log_ok "All Alpine packages installed and cached for persistence across reboots."
 else

@@ -315,25 +315,25 @@ class PrompterDialog(QDialog):
         top_layout.addStretch(1)
 
         # Smaller versions of critical studio transport buttons
-        btn_h = max(32, int(round(36 * self._scale)))
+        btn_h = max(34, int(round(38 * self._scale)))
 
         self.record_btn = QPushButton("● Record")
         self.record_btn.setFixedHeight(btn_h)
-        self.record_btn.setMinimumWidth(96)
+        self.record_btn.setMinimumWidth(max(96, int(round(104 * self._scale))))
         self.record_btn.setToolTip("Start / Stop Recording [R]")
         self.record_btn.clicked.connect(self._on_record_clicked)
         top_layout.addWidget(self.record_btn)
 
         self.pause_btn = QPushButton("❚❚ Pause")
         self.pause_btn.setFixedHeight(btn_h)
-        self.pause_btn.setMinimumWidth(86)
+        self.pause_btn.setMinimumWidth(max(88, int(round(94 * self._scale))))
         self.pause_btn.setToolTip("Pause / Resume Recording [P]")
         self.pause_btn.clicked.connect(self._on_pause_clicked)
         top_layout.addWidget(self.pause_btn)
 
         self.talkback_btn = QPushButton("◉ Talkback")
         self.talkback_btn.setFixedHeight(btn_h)
-        self.talkback_btn.setMinimumWidth(100)
+        self.talkback_btn.setMinimumWidth(max(102, int(round(110 * self._scale))))
         self.talkback_btn.setToolTip("Talkback: Click/Latch when idle, Hold PTT when recording [T]")
         self.talkback_btn.pressed.connect(self._on_talkback_pressed)
         self.talkback_btn.released.connect(self._on_talkback_released)
@@ -341,7 +341,7 @@ class PrompterDialog(QDialog):
 
         self.cough_btn = QPushButton("◉ Cough")
         self.cough_btn.setFixedHeight(btn_h)
-        self.cough_btn.setMinimumWidth(88)
+        self.cough_btn.setMinimumWidth(max(90, int(round(96 * self._scale))))
         self.cough_btn.setToolTip("Hold [B] for Cough Mute, or click to toggle Mute")
         self.cough_btn.pressed.connect(self._on_cough_pressed)
         self.cough_btn.released.connect(self._on_cough_released)
@@ -349,6 +349,7 @@ class PrompterDialog(QDialog):
 
         self.close_btn = QPushButton("✕ Close")
         self.close_btn.setFixedHeight(btn_h)
+        self.close_btn.setStyleSheet(self._ribbon_btn_style("default"))
         self.close_btn.setToolTip("Close Prompter and return to Studio Deck [Esc]")
         self.close_btn.clicked.connect(self.close)
         top_layout.addWidget(self.close_btn)
@@ -378,9 +379,15 @@ class PrompterDialog(QDialog):
         rib_layout.setContentsMargins(10, 5, 10, 5)
         rib_layout.setSpacing(8)
 
+        rib_h = max(32, int(round(34 * self._scale)))
+        icon_btn_style = self._ribbon_btn_style("default", icon_only=True)
+        text_btn_style = self._ribbon_btn_style("default", icon_only=False)
+
         # Font Size Controls
         self.btn_font_down = QPushButton("A−")
-        self.btn_font_down.setFixedSize(36, 30)
+        self.btn_font_down.setFixedHeight(rib_h)
+        self.btn_font_down.setMinimumWidth(max(44, int(round(46 * self._scale))))
+        self.btn_font_down.setStyleSheet(icon_btn_style)
         self.btn_font_down.setToolTip("Decrease text size [-]")
         self.btn_font_down.clicked.connect(lambda: self.adjust_font_size(-3))
         rib_layout.addWidget(self.btn_font_down)
@@ -393,14 +400,17 @@ class PrompterDialog(QDialog):
         rib_layout.addWidget(self.lbl_font_size)
 
         self.btn_font_up = QPushButton("A+")
-        self.btn_font_up.setFixedSize(36, 30)
+        self.btn_font_up.setFixedHeight(rib_h)
+        self.btn_font_up.setMinimumWidth(max(44, int(round(46 * self._scale))))
+        self.btn_font_up.setStyleSheet(icon_btn_style)
         self.btn_font_up.setToolTip("Increase text size [+]")
         self.btn_font_up.clicked.connect(lambda: self.adjust_font_size(3))
         rib_layout.addWidget(self.btn_font_up)
 
         # Mode Switch: Direct Navigation vs Autoscroll
         self.btn_scroll_mode = QPushButton("Mode: Direct")
-        self.btn_scroll_mode.setFixedHeight(30)
+        self.btn_scroll_mode.setFixedHeight(rib_h)
+        self.btn_scroll_mode.setStyleSheet(text_btn_style)
         self.btn_scroll_mode.setToolTip(
             "Switch between Direct Navigation (keys/wheel scroll directly) and Autoscroll (keys/wheel adjust speed) [A]"
         )
@@ -408,13 +418,16 @@ class PrompterDialog(QDialog):
         rib_layout.addWidget(self.btn_scroll_mode)
 
         self.btn_autoscroll_play = QPushButton("▶ Scroll")
-        self.btn_autoscroll_play.setFixedHeight(30)
+        self.btn_autoscroll_play.setFixedHeight(rib_h)
+        self.btn_autoscroll_play.setStyleSheet(text_btn_style)
         self.btn_autoscroll_play.setToolTip("Start / Pause Autoscroll [G]")
         self.btn_autoscroll_play.clicked.connect(self._toggle_autoscroll_running)
         rib_layout.addWidget(self.btn_autoscroll_play)
 
         self.btn_speed_down = QPushButton("−")
-        self.btn_speed_down.setFixedSize(28, 30)
+        self.btn_speed_down.setFixedHeight(rib_h)
+        self.btn_speed_down.setMinimumWidth(max(34, int(round(36 * self._scale))))
+        self.btn_speed_down.setStyleSheet(icon_btn_style)
         self.btn_speed_down.setToolTip("Slower autoscroll [Up in Autoscroll mode]")
         self.btn_speed_down.clicked.connect(lambda: self.adjust_autoscroll_speed(-10.0))
         rib_layout.addWidget(self.btn_speed_down)
@@ -427,13 +440,16 @@ class PrompterDialog(QDialog):
         rib_layout.addWidget(self.lbl_speed)
 
         self.btn_speed_up = QPushButton("+")
-        self.btn_speed_up.setFixedSize(28, 30)
+        self.btn_speed_up.setFixedHeight(rib_h)
+        self.btn_speed_up.setMinimumWidth(max(34, int(round(36 * self._scale))))
+        self.btn_speed_up.setStyleSheet(icon_btn_style)
         self.btn_speed_up.setToolTip("Faster autoscroll [Down in Autoscroll mode]")
         self.btn_speed_up.clicked.connect(lambda: self.adjust_autoscroll_speed(10.0))
         rib_layout.addWidget(self.btn_speed_up)
 
         self.btn_top = QPushButton("↺ Top")
-        self.btn_top.setFixedHeight(30)
+        self.btn_top.setFixedHeight(rib_h)
+        self.btn_top.setStyleSheet(text_btn_style)
         self.btn_top.setToolTip("Jump to top of script [Home]")
         self.btn_top.clicked.connect(self.scroll_to_top)
         rib_layout.addWidget(self.btn_top)
@@ -442,7 +458,8 @@ class PrompterDialog(QDialog):
 
         # Whisper AI Toggle & Status
         self.btn_ai_toggle = QPushButton("◎ AI Follow: OFF")
-        self.btn_ai_toggle.setFixedHeight(30)
+        self.btn_ai_toggle.setFixedHeight(rib_h)
+        self.btn_ai_toggle.setStyleSheet(text_btn_style)
         self.btn_ai_toggle.setToolTip(
             "Toggle Whisper AI speech-to-text auto-scroll (excludes (...), [...], {...} directions)"
         )
@@ -457,18 +474,47 @@ class PrompterDialog(QDialog):
 
         # Local Edit / Save
         self.btn_edit_local = QPushButton("✎ Edit")
-        self.btn_edit_local.setFixedHeight(30)
+        self.btn_edit_local.setFixedHeight(rib_h)
+        self.btn_edit_local.setStyleSheet(text_btn_style)
         self.btn_edit_local.setToolTip("Edit script locally without losing reading position")
         self.btn_edit_local.clicked.connect(self._toggle_local_edit)
         rib_layout.addWidget(self.btn_edit_local)
 
         self.btn_cancel_edit = QPushButton("Cancel")
-        self.btn_cancel_edit.setFixedHeight(30)
+        self.btn_cancel_edit.setFixedHeight(rib_h)
+        self.btn_cancel_edit.setStyleSheet(text_btn_style)
         self.btn_cancel_edit.setVisible(False)
         self.btn_cancel_edit.clicked.connect(self._cancel_local_edit)
         rib_layout.addWidget(self.btn_cancel_edit)
 
         root.addWidget(ribbon, stretch=0)
+
+    def _ribbon_btn_style(self, variant: str = "default", icon_only: bool = False) -> str:
+        """Compact button stylesheet so ribbon labels & glyphs are never clipped by global QPushButton padding."""
+        font_px = max(12, int(round(13 * self._scale)))
+        pad_v = max(2, int(round(4 * self._scale)))
+        pad_h = max(4, int(round(6 * self._scale))) if icon_only else max(8, int(round(10 * self._scale)))
+        radius = max(5, int(round(6 * self._scale)))
+        if variant == "blue":
+            bg, fg, border, hover_bg = "#162436", "#79C0FF", "#388BFD", "#1E314A"
+            weight = "700"
+        elif variant == "green":
+            bg, fg, border, hover_bg = "#0F2D1E", "#7EE787", "#2EA043", "#163D29"
+            weight = "700"
+        elif variant == "primary":
+            bg, fg, border, hover_bg = "#1F6FEB", "#FFFFFF", "#388BFD", "#388BFD"
+            weight = "700"
+        else:
+            bg, fg, border, hover_bg = "#21262D", "#F0F6FC", "#30363D", "#30363D"
+            weight = "600"
+        return (
+            f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
+            f"border-radius: {radius}px; padding: {pad_v}px {pad_h}px; "
+            f"font-size: {font_px}px; font-weight: {weight}; }} "
+            f"QPushButton:hover {{ background-color: {hover_bg}; border-color: #8B949E; }} "
+            f"QPushButton:pressed {{ background-color: #161B22; }} "
+            f"QPushButton:disabled {{ background-color: #1A1E24; color: #6E7681; border-color: #21262D; }}"
+        )
 
     # ------------------------------------------------------------------
     # Script Loading, Position-Preserving Live Updates & Styling
@@ -668,12 +714,9 @@ class PrompterDialog(QDialog):
     def _update_mode_controls(self) -> None:
         is_auto = self._scroll_mode == "autoscroll"
         self.btn_scroll_mode.setText("Mode: Auto-Scroll" if is_auto else "Mode: Direct")
-        if is_auto:
-            self.btn_scroll_mode.setStyleSheet(
-                "background-color: #162436; color: #79C0FF; border: 1px solid #388BFD; font-weight: 700;"
-            )
-        else:
-            self.btn_scroll_mode.setStyleSheet("")
+        self.btn_scroll_mode.setStyleSheet(
+            self._ribbon_btn_style("blue" if is_auto else "default")
+        )
 
         self.btn_autoscroll_play.setVisible(is_auto)
         self.btn_speed_down.setVisible(is_auto)
@@ -683,22 +726,18 @@ class PrompterDialog(QDialog):
 
         if self._autoscroll_running:
             self.btn_autoscroll_play.setText("❚❚ Pause Scroll")
-            self.btn_autoscroll_play.setStyleSheet(
-                "background-color: #0F2D1E; color: #7EE787; border: 1px solid #2EA043; font-weight: 700;"
-            )
+            self.btn_autoscroll_play.setStyleSheet(self._ribbon_btn_style("green"))
         else:
             self.btn_autoscroll_play.setText("▶ Start Scroll")
-            self.btn_autoscroll_play.setStyleSheet("")
+            self.btn_autoscroll_play.setStyleSheet(self._ribbon_btn_style("default"))
 
         # AI button styling
         if self._ai_enabled:
             self.btn_ai_toggle.setText("◎ AI Follow: ON")
-            self.btn_ai_toggle.setStyleSheet(
-                "background-color: #0F2D1E; color: #7EE787; border: 1px solid #2EA043; font-weight: 700;"
-            )
+            self.btn_ai_toggle.setStyleSheet(self._ribbon_btn_style("green"))
         else:
             self.btn_ai_toggle.setText("○ AI Follow: OFF")
-            self.btn_ai_toggle.setStyleSheet("")
+            self.btn_ai_toggle.setStyleSheet(self._ribbon_btn_style("default"))
 
     def scroll_direct_by(self, pixels: int) -> None:
         sb = self.script_view.verticalScrollBar()
@@ -835,9 +874,7 @@ class PrompterDialog(QDialog):
             self.script_view.set_edit_mode(True)
             self.script_view.setExtraSelections([])
             self.btn_edit_local.setText("✓ Save Script")
-            self.btn_edit_local.setStyleSheet(
-                "background-color: #1F6FEB; color: #FFFFFF; border: 1px solid #388BFD; font-weight: 700;"
-            )
+            self.btn_edit_local.setStyleSheet(self._ribbon_btn_style("primary"))
             self.btn_cancel_edit.setVisible(True)
             self.script_view.setFocus()
             self._update_mode_controls()
@@ -847,7 +884,7 @@ class PrompterDialog(QDialog):
             self._is_editing_local = False
             self.script_view.set_edit_mode(False)
             self.btn_edit_local.setText("✎ Edit")
-            self.btn_edit_local.setStyleSheet("")
+            self.btn_edit_local.setStyleSheet(self._ribbon_btn_style("default"))
             self.btn_cancel_edit.setVisible(False)
             ok, _msg, _path, _mtime = self.config_manager.save_project_script(
                 sanitized, project_name=self._active_project
@@ -879,7 +916,7 @@ class PrompterDialog(QDialog):
         self._is_editing_local = False
         self.script_view.set_edit_mode(False)
         self.btn_edit_local.setText("✎ Edit")
-        self.btn_edit_local.setStyleSheet("")
+        self.btn_edit_local.setStyleSheet(self._ribbon_btn_style("default"))
         self.btn_cancel_edit.setVisible(False)
         self.apply_script_html(self._current_html, preserve_position=True)
 
@@ -961,7 +998,7 @@ class PrompterDialog(QDialog):
         elif is_rec:
             self.pause_btn.setText("❚❚ Pause")
             self.pause_btn.setStyleSheet(
-                build_pause_record_button_style("ready", compact_scale)
+                build_pause_record_button_style("active", compact_scale)
             )
         else:
             self.pause_btn.setText("❚❚ Pause")
@@ -977,20 +1014,25 @@ class PrompterDialog(QDialog):
         else:
             self.talkback_btn.setText("◉ Talkback")
             self.talkback_btn.setStyleSheet(
-                build_talkback_button_style(True, False, compact_scale)
+                build_talkback_button_style(False, True, compact_scale)
             )
 
+        cough_font_px = max(12, int(round(13 * self._scale)))
+        cough_pad_v = max(2, int(round(4 * self._scale)))
+        cough_pad_h = max(8, int(round(10 * self._scale)))
         if is_muted:
             self.cough_btn.setText("✕ Muted")
             self.cough_btn.setStyleSheet(
-                "background-color: #D72638; color: #FFFFFF; border: 1px solid #FF7B72; "
-                "border-radius: 6px; font-weight: 700;"
+                f"QPushButton {{ background-color: #D72638; color: #FFFFFF; border: 1px solid #FF7B72; "
+                f"border-radius: 6px; padding: {cough_pad_v}px {cough_pad_h}px; "
+                f"font-size: {cough_font_px}px; font-weight: 700; }}"
             )
         else:
             self.cough_btn.setText("◉ Cough")
             self.cough_btn.setStyleSheet(
-                "background-color: #161B22; color: #7EE787; border: 1px solid #2EA043; "
-                "border-radius: 6px; font-weight: 700;"
+                f"QPushButton {{ background-color: #161B22; color: #7EE787; border: 1px solid #2EA043; "
+                f"border-radius: 6px; padding: {cough_pad_v}px {cough_pad_h}px; "
+                f"font-size: {cough_font_px}px; font-weight: 700; }}"
             )
 
     # ------------------------------------------------------------------

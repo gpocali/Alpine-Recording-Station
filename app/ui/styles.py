@@ -166,7 +166,7 @@ def build_main_stylesheet(scale: float = 1.0) -> str:
         color: #6E7681;
     }}
 
-    QLineEdit, QComboBox, QListWidget, QSpinBox {{
+    QLineEdit, QComboBox, QListWidget, QSpinBox, QDoubleSpinBox {{
         background-color: #161B22;
         color: #F0F6FC;
         border: 1px solid #30363D;
@@ -177,8 +177,41 @@ def build_main_stylesheet(scale: float = 1.0) -> str:
         selection-color: #FFFFFF;
     }}
 
-    QLineEdit:focus, QComboBox:focus, QListWidget:focus, QSpinBox:focus {{
+    QLineEdit:focus, QComboBox:focus, QListWidget:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
         border: 2px solid #388BFD;
+    }}
+
+    QSpinBox, QDoubleSpinBox {{
+        padding-right: {max(24, int(round(28 * scale)))}px;
+    }}
+
+    QSpinBox::up-button, QDoubleSpinBox::up-button {{
+        subcontrol-origin: border;
+        subcontrol-position: top right;
+        width: {max(20, int(round(24 * scale)))}px;
+        background-color: #21262D;
+        border-left: 1px solid #30363D;
+        border-bottom: 1px solid #30363D;
+        border-top-right-radius: {radius}px;
+    }}
+
+    QSpinBox::down-button, QDoubleSpinBox::down-button {{
+        subcontrol-origin: border;
+        subcontrol-position: bottom right;
+        width: {max(20, int(round(24 * scale)))}px;
+        background-color: #21262D;
+        border-left: 1px solid #30363D;
+        border-bottom-right-radius: {radius}px;
+    }}
+
+    QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+    QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
+        background-color: #30363D;
+    }}
+
+    QSpinBox::up-button:pressed, QSpinBox::down-button:pressed,
+    QDoubleSpinBox::up-button:pressed, QDoubleSpinBox::down-button:pressed {{
+        background-color: #1F6FEB;
     }}
 
     QComboBox:disabled {{

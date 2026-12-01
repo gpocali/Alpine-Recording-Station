@@ -48,12 +48,18 @@ cleanup_stale_x_locks() {
 }
 
 check_runtime_packages_ok() {
-    for bin in Xorg xinit startx openbox xset; do
+    for bin in Xorg xinit startx openbox xset fc-list; do
         if ! command -v "$bin" >/dev/null 2>&1; then
             return 1
         fi
     done
     if ! command -v python3 >/dev/null 2>&1; then
+        return 1
+    fi
+    if ! fc-list : family 2>/dev/null | grep -qi "DejaVu"; then
+        return 1
+    fi
+    if [ ! -d /usr/share/fonts/misc ]; then
         return 1
     fi
     if ! PYTHONPATH="${APP_DIR}" QT_QPA_PLATFORM=offscreen python3 -c "import PyQt6.QtWidgets, numpy, app.main" >/dev/null 2>&1; then
@@ -91,6 +97,9 @@ ensure_runtime_packages() {
         apk add --no-network /etc/apk/cache/*.apk >>"${APP_LOG}" 2>&1 || \
             apk fix --no-network >>"${APP_LOG}" 2>&1 || true
     fi
+    if command -v fc-cache >/dev/null 2>&1; then
+        fc-cache -f >>"${APP_LOG}" 2>&1 || true
+    fi
 
     # 2. If still missing packages, install over network and populate persistent cache
     if ! check_runtime_packages_ok; then
@@ -103,7 +112,8 @@ ensure_runtime_packages() {
             python3 py3-qt6 py3-numpy alsa-lib alsa-utils alsa-ucm-conf
             samba samba-common-tools xorg-server xinit xauth xset openbox
             xf86-input-libinput xf86-input-evdev xf86-video-fbdev mesa-dri-gallium
-            ttf-dejavu fontconfig libxkbcommon-x11 xcb-util-wm xcb-util-image
+            fontconfig font-cursor-misc font-misc-misc font-alias
+            libxkbcommon-x11 xcb-util-wm xcb-util-image
             xcb-util-keysyms xcb-util-renderutil xcb-util-cursor dbus kbd eudev
             util-linux iproute2 openssl ca-certificates
         "
@@ -115,16 +125,31 @@ ensure_runtime_packages() {
         apk fix >>"${APP_LOG}" 2>&1 || true
         # shellcheck disable=SC2086
         apk add $REQ_PKGS >>"${APP_LOG}" 2>&1 || true
-        for opt_pkg in qt6-qtbase-x11 xsetroot font-cursor-misc libxcursor xcursor-themes adwaita-icon-theme; do
-            apk add "$opt_pkg" >>"${APP_LOG}" 2>&1 || true
+        FONT_PKGS_INSTALLED=""
+        if apk add font-dejavu >>"${APP_LOG}" 2>&1; then
+            FONT_PKGS_INSTALLED="font-dejavu"
+        elif apk add ttf-dejavu >>"${APP_LOG}" 2>&1; then
+            FONT_PKGS_INSTALLED="ttf-dejavu"
+        fi
+        OPT_PKGS_INSTALLED=""
+        for opt_pkg in qt6-qtbase-x11 xsetroot libxcursor adwaita-icon-theme font-noto-symbols; do
+            if apk add "$opt_pkg" >>"${APP_LOG}" 2>&1; then
+                OPT_PKGS_INSTALLED="${OPT_PKGS_INSTALLED} ${opt_pkg}"
+            fi
         done
+        if command -v fc-cache >/dev/null 2>&1; then
+            fc-cache -f >>"${APP_LOG}" 2>&1 || true
+        fi
         apk cache sync >>"${APP_LOG}" 2>&1 || apk cache download >>"${APP_LOG}" 2>&1 || true
         if [ -d /etc/apk/cache ] && [ "$(cd /etc/apk/cache 2>/dev/null && pwd -P)" != "$(cd "${APK_CACHE_DIR}" 2>/dev/null && pwd -P)" ]; then
             cp -f /etc/apk/cache/*.apk /etc/apk/cache/APKINDEX*.tar.gz "${APK_CACHE_DIR}/" 2>/dev/null || true
         fi
         if ! ls "${APK_CACHE_DIR}"/*.apk >/dev/null 2>&1; then
             # shellcheck disable=SC2086
-            apk fetch --recursive -o "${APK_CACHE_DIR}" $REQ_PKGS xsetroot 2>/dev/null || true
+            apk fetch --recursive -o "${APK_CACHE_DIR}" $REQ_PKGS $FONT_PKGS_INSTALLED $OPT_PKGS_INSTALLED 2>/dev/null || true
+        elif ! ls "${APK_CACHE_DIR}"/*dejavu*.apk >/dev/null 2>&1 || ! ls "${APK_CACHE_DIR}"/font-cursor-misc*.apk >/dev/null 2>&1; then
+            # shellcheck disable=SC2086
+            apk fetch --recursive -o "${APK_CACHE_DIR}" fontconfig font-cursor-misc font-misc-misc font-alias $FONT_PKGS_INSTALLED $OPT_PKGS_INSTALLED 2>/dev/null || true
         fi
     fi
 
@@ -222,6 +247,20 @@ run_doctor() {
             issues=$((issues + 1))
         fi
     done
+
+    # 3b. Check Font & Glyph packages (DejaVu + X11 misc/cursor fonts)
+    if command -v fc-list >/dev/null 2>&1 && fc-list : family 2>/dev/null | grep -qi "DejaVu"; then
+        log_ok "DejaVu UI glyph fonts detected via fontconfig."
+    else
+        log_err "DejaVu fonts missing (install 'font-dejavu' / 'ttf-dejavu' and 'fontconfig')."
+        issues=$((issues + 1))
+    fi
+    if [ -d /usr/share/fonts/misc ]; then
+        log_ok "X11 misc/cursor font directory present (/usr/share/fonts/misc)."
+    else
+        log_warn "X11 misc/cursor fonts missing (install 'font-cursor-misc', 'font-misc-misc', 'font-alias')."
+        issues=$((issues + 1))
+    fi
 
     # 4. Check Python & PyQt6 import
     if command -v python3 >/dev/null 2>&1; then

@@ -472,11 +472,26 @@ class TestPrompterDialogAndSettingsUi(unittest.TestCase):
             on_cough_released=lambda: actions.append("cough_off"),
         )
         try:
-            # Verify compact critical buttons exist
+            # Verify compact critical buttons exist and ribbon buttons carry explicit compact padding
             self.assertIsNotNone(dlg.record_btn)
             self.assertIsNotNone(dlg.pause_btn)
             self.assertIsNotNone(dlg.talkback_btn)
             self.assertIsNotNone(dlg.cough_btn)
+            for rib_btn in (
+                dlg.btn_font_down,
+                dlg.btn_font_up,
+                dlg.btn_scroll_mode,
+                dlg.btn_autoscroll_play,
+                dlg.btn_speed_down,
+                dlg.btn_speed_up,
+                dlg.btn_top,
+                dlg.btn_ai_toggle,
+                dlg.btn_edit_local,
+                dlg.btn_cancel_edit,
+                dlg.close_btn,
+            ):
+                self.assertIn("padding:", rib_btn.styleSheet())
+                self.assertGreaterEqual(rib_btn.minimumHeight(), 32)
 
             # Adjust font size and verify persistence
             orig_size = dlg._font_size
@@ -526,6 +541,33 @@ class TestPrompterDialogAndSettingsUi(unittest.TestCase):
             self.assertEqual(self.cfg.settings.prompter_autoscroll_speed, 65.0)
         finally:
             dlg.close()
+
+
+class TestPrompterStylesAndGlyphPackages(unittest.TestCase):
+    def test_styles_include_double_spinbox_and_spinbox_buttons(self) -> None:
+        from app.ui.styles import build_main_stylesheet
+
+        css = build_main_stylesheet(1.0)
+        self.assertIn("QDoubleSpinBox", css)
+        self.assertIn("QDoubleSpinBox:focus", css)
+        self.assertIn("QSpinBox::up-button, QDoubleSpinBox::up-button", css)
+        self.assertIn("QSpinBox::down-button, QDoubleSpinBox::down-button", css)
+
+    def test_installer_and_launcher_configure_alpine_font_and_glyph_packages(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        install_sh = (repo_root / "install.sh").read_text(encoding="utf-8")
+        launcher = (repo_root / "config" / "alpine-recorder").read_text(encoding="utf-8")
+
+        for text in (install_sh, launcher):
+            self.assertIn("font-dejavu", text)
+            self.assertIn("ttf-dejavu", text)
+            self.assertIn("font-cursor-misc", text)
+            self.assertIn("font-misc-misc", text)
+            self.assertIn("font-alias", text)
+            self.assertIn("fc-cache -f", text)
+            self.assertNotIn("xcursor-themes", text)
+
+        self.assertIn("fc-list", launcher)
 
 
 if __name__ == "__main__":
