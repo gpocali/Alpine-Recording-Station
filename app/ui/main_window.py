@@ -39,7 +39,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app.audio_engine import AudioDeviceCapabilities, AudioEngine
+from app.audio_engine import STANDARD_BIT_DEPTHS, AudioDeviceCapabilities, AudioEngine
 from app.config_manager import (
     ConfigManager,
     RecordingEntry,
@@ -1427,7 +1427,7 @@ class MainWindow(QMainWindow):
 
         if selected_dev is not None:
             # Default to maximum bit depth and sample rate if unset or unsupported
-            if settings.bit_depth not in selected_dev.supported_bit_depths:
+            if settings.bit_depth not in STANDARD_BIT_DEPTHS:
                 settings.bit_depth = selected_dev.max_bit_depth
             if settings.sample_rate not in selected_dev.supported_sample_rates:
                 settings.sample_rate = selected_dev.max_sample_rate

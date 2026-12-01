@@ -6413,8 +6413,11 @@ dialog.confirm-dialog p {{
     const dev = findCaptureDevice(devId);
     const known = (s.known_device_defaults && s.known_device_defaults[devId]) || {{}};
 
-    const bitDepths = dev ? dev.supported_bit_depths : [16, 24, 32];
-    const sampleRates = dev ? dev.supported_sample_rates : [44100, 48000, 96000];
+    const nativeBitDepths = (dev && Array.isArray(dev.supported_bit_depths)) ? dev.supported_bit_depths : [];
+    const bitDepths = [16, 24, 32];
+    const sampleRates = (dev && Array.isArray(dev.supported_sample_rates) && dev.supported_sample_rates.length > 0)
+      ? dev.supported_sample_rates
+      : [44100, 48000, 96000];
     const maxCh = dev ? Math.max(1, dev.max_channels || 1) : 1;
 
     let targetBd = dev ? dev.max_bit_depth : (s.bit_depth || 24);
@@ -6430,9 +6433,13 @@ dialog.confirm-dialog p {{
       targetSr = Number(known.sample_rate);
     }}
 
+    const markNativeBd = nativeBitDepths.length > 0 && nativeBitDepths.length < bitDepths.length;
     setSelectOptions(
       setBitDepth,
-      bitDepths.map(function(bd) {{ return [bd, bd + "-bit PCM"]; }}),
+      bitDepths.map(function(bd) {{
+        const tag = (markNativeBd && nativeBitDepths.indexOf(bd) !== -1) ? " (Hardware Native)" : "";
+        return [bd, bd + "-bit PCM" + tag];
+      }}),
       targetBd
     );
     setSelectOptions(

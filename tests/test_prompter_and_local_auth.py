@@ -978,6 +978,62 @@ class TestAdminWebSettingsAPI(unittest.TestCase):
         self.assertEqual(st, 200, res)
         self.assertFalse(any(u["username"] == "helper1" for u in res["users"]))
 
+    def test_resolve_alsa_format_and_all_three_bit_depths_in_web_ui(self) -> None:
+        from app.audio_engine import (
+            SND_PCM_FORMAT_S24_3LE,
+            SND_PCM_FORMAT_S32_LE,
+            AudioDeviceCapabilities,
+        )
+
+        # USB Audio Class 2.0 interface exposing only S32_LE natively
+        dev = AudioDeviceCapabilities(
+            device_id="hw:1,0",
+            card_index=1,
+            device_index=0,
+            name="USB Interface",
+            description="Single-format UAC2",
+            is_usb=True,
+            is_capture=True,
+            is_playback=True,
+            supported_sample_rates=[48000, 96000],
+            supported_bit_depths=[32],
+            alsa_format_map={32: SND_PCM_FORMAT_S32_LE},
+        )
+        self.assertEqual(dev.resolve_alsa_format(32), SND_PCM_FORMAT_S32_LE)
+        self.assertEqual(dev.resolve_alsa_format(24), SND_PCM_FORMAT_S32_LE)
+        self.assertEqual(dev.resolve_alsa_format(16), SND_PCM_FORMAT_S32_LE)
+
+        # Interface exposing 24-bit and 32-bit prefers exact match when available
+        dev2 = AudioDeviceCapabilities(
+            device_id="hw:2,0",
+            card_index=2,
+            device_index=0,
+            name="Dual Format USB",
+            description="Dual-format UAC2",
+            is_usb=True,
+            is_capture=True,
+            is_playback=True,
+            supported_sample_rates=[48000],
+            supported_bit_depths=[24, 32],
+            alsa_format_map={24: SND_PCM_FORMAT_S24_3LE, 32: SND_PCM_FORMAT_S32_LE},
+        )
+        self.assertEqual(dev2.resolve_alsa_format(24), SND_PCM_FORMAT_S24_3LE)
+        self.assertEqual(dev2.resolve_alsa_format(16), SND_PCM_FORMAT_S32_LE)
+
+        # Admin Web UI script populates all 3 standard bit depths [16, 24, 32]
+        ok, _ = self.server.web_user_manager.add_user("bdadmin", "bdPass1234", role="admin")
+        self.assertTrue(ok)
+        st, login = self._req(
+            "POST",
+            "/api/login",
+            {"login_mode": "local", "username": "bdadmin", "password": "bdPass1234"},
+        )
+        self.assertEqual(st, 200)
+        st_html, html = self._req_html("/", token=login["auth_token"])
+        self.assertEqual(st_html, 200)
+        self.assertIn("const bitDepths = [16, 24, 32];", html)
+        self.assertIn("(Hardware Native)", html)
+
 
 if __name__ == "__main__":
     unittest.main()

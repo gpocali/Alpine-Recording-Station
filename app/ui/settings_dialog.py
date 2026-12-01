@@ -910,9 +910,13 @@ class SettingsDialog(QDialog):
                 self.input_channel_combo.addItem("Channel 1 (Default)", 0)
                 return
 
-            # Populate supported bit depths (ascending order, defaulting to maximum)
-            for bd in sorted(dev.supported_bit_depths):
-                self.bit_depth_combo.addItem(f"{bd}-bit PCM", bd)
+            # Populate all standard WAV PCM bit depths (16, 24, 32-bit), marking native hardware format when subset
+            native_bds = set(dev.supported_bit_depths)
+            standard_bds = (16, 24, 32)
+            mark_native = 0 < len(native_bds) < len(standard_bds)
+            for bd in standard_bds:
+                suffix = " (Hardware Native)" if (mark_native and bd in native_bds) else ""
+                self.bit_depth_combo.addItem(f"{bd}-bit PCM{suffix}", bd)
 
             # Populate supported sample rates (ascending order, defaulting to maximum)
             for sr in sorted(dev.supported_sample_rates):
@@ -930,9 +934,9 @@ class SettingsDialog(QDialog):
             target_in_ch = settings.input_channel
 
             saved_per_dev = settings.known_device_defaults.get(dev_id, {})
-            if use_saved_values and settings.bit_depth in dev.supported_bit_depths:
+            if use_saved_values and settings.bit_depth in standard_bds:
                 target_bd = settings.bit_depth
-            elif saved_per_dev.get("bit_depth") in dev.supported_bit_depths:
+            elif saved_per_dev.get("bit_depth") in standard_bds:
                 target_bd = int(saved_per_dev["bit_depth"])
 
             if use_saved_values and settings.sample_rate in dev.supported_sample_rates:

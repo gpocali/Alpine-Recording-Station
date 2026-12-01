@@ -110,6 +110,14 @@ class AudioDeviceCapabilities:
     def max_bit_depth(self) -> int:
         return max(self.supported_bit_depths) if self.supported_bit_depths else 16
 
+    def resolve_alsa_format(self, target_bit_depth: int) -> int:
+        """Return the ALSA capture format for ``target_bit_depth``, falling back to the highest native format."""
+        if target_bit_depth in self.alsa_format_map:
+            return self.alsa_format_map[target_bit_depth]
+        if self.alsa_format_map:
+            return self.alsa_format_map[max(self.alsa_format_map.keys())]
+        return SND_PCM_FORMAT_S16_LE
+
     @property
     def display_name(self) -> str:
         usb_tag = "[USB] " if self.is_usb else ""
@@ -1531,7 +1539,7 @@ class AudioEngine:
         hw_params = ctypes.c_void_p()
         lib.snd_pcm_hw_params_malloc(ctypes.byref(hw_params))
         try:
-            alsa_fmt = device.alsa_format_map.get(bit_depth, SND_PCM_FORMAT_S16_LE)
+            alsa_fmt = device.resolve_alsa_format(bit_depth)
             hw_channels = max(
                 device.min_channels,
                 min(device.max_channels, max(2, input_channel + 1)),
@@ -2700,7 +2708,7 @@ class AudioEngine:
         hw_params = ctypes.c_void_p()
         lib.snd_pcm_hw_params_malloc(ctypes.byref(hw_params))
         try:
-            alsa_fmt = device.alsa_format_map.get(bit_depth, SND_PCM_FORMAT_S16_LE)
+            alsa_fmt = device.resolve_alsa_format(bit_depth)
             hw_channels = max(
                 device.min_channels,
                 min(device.max_channels, max(2, processor.input_channel + 1)),
