@@ -1851,7 +1851,13 @@ def install_whisper_cli_binary(
             icd_pkg = str(vk_probe.get("icd_package") or "")
             if icd_pkg:
                 vk_runtime_pkgs.append(icd_pkg)
-            vk_build_pkgs = ["vulkan-headers", "vulkan-loader-dev", "shaderc", "glslang"]
+            vk_build_pkgs = [
+                "vulkan-headers",
+                "vulkan-loader-dev",
+                "shaderc",
+                "spirv-headers",
+                "glslang",
+            ]
             if on_progress:
                 on_progress(
                     22,
@@ -1865,7 +1871,7 @@ def install_whisper_cli_binary(
             )
             if vk_res.returncode != 0:
                 # Retry without optional glslang if not present in this Alpine release
-                vk_build_pkgs = ["vulkan-headers", "vulkan-loader-dev", "shaderc"]
+                vk_build_pkgs = ["vulkan-headers", "vulkan-loader-dev", "shaderc", "spirv-headers"]
                 vk_res = subprocess.run(
                     [apk_bin, "add", *vk_runtime_pkgs, *vk_build_pkgs],
                     stdout=subprocess.DEVNULL,
