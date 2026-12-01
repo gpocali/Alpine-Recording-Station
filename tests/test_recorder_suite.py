@@ -3834,5 +3834,167 @@ class TestMuteAutoPauseAndSessionTimeout(unittest.TestCase):
                 app.processEvents()
 
 
+class TestWhisperRealtimeOptimizations(unittest.TestCase):
+    """Tests for persistent whisper-server, quantized models, Vulkan detection, and low-power CPU tuning."""
+
+    def test_quantized_models_english_detection_and_thread_budget(self) -> None:
+        from app.prompter_engine import (
+            WHISPER_MODEL_OPTIONS,
+            WHISPER_MODEL_URLS,
+            _compute_whisper_threads,
+            _is_english_model,
+        )
+
+        option_keys = [k for k, _ in WHISPER_MODEL_OPTIONS]
+        for expected in ("tiny.en-q5_1", "tiny.en-q8_0", "base.en-q5_1", "small.en-q5_1", "tiny.en"):
+            self.assertIn(expected, option_keys)
+            self.assertIn(expected, WHISPER_MODEL_URLS)
+            self.assertTrue(WHISPER_MODEL_URLS[expected].endswith(f"ggml-{expected}.bin"))
+
+        self.assertTrue(_is_english_model("tiny.en"))
+        self.assertTrue(_is_english_model("tiny.en-q5_1"))
+        self.assertTrue(_is_english_model("base.en-q8_0"))
+        self.assertFalse(_is_english_model("tiny"))
+        self.assertFalse(_is_english_model("tiny-q5_1"))
+
+        # Thread budgets are always >= 1 and <= 2 when GPU is active
+        self.assertGreaterEqual(_compute_whisper_threads(use_gpu=False), 1)
+        self.assertLessEqual(_compute_whisper_threads(use_gpu=False), 4)
+        self.assertGreaterEqual(_compute_whisper_threads(use_gpu=True), 1)
+        self.assertLessEqual(_compute_whisper_threads(use_gpu=True), 2)
+
+    def test_vulkan_igpu_detection_from_mocked_sysfs(self) -> None:
+        from app.prompter_engine import detect_vulkan_gpu
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dri = root / "dri"
+            drm = root / "drm"
+            icd = root / "icd.d"
+            dri.mkdir()
+            (drm / "card0" / "device").mkdir(parents=True)
+            icd.mkdir()
+
+            # No render node -> unavailable
+            res_none = detect_vulkan_gpu(dri_root=dri, sys_drm_root=drm, icd_dir=icd)
+            self.assertFalse(res_none["available"])
+            self.assertFalse(res_none["has_render_node"])
+
+            # Intel iGPU render node without ICD yet
+            (dri / "renderD128").write_bytes(b"")
+            (drm / "card0" / "device" / "vendor").write_text("0x8086\n", encoding="utf-8")
+            res_no_icd = detect_vulkan_gpu(dri_root=dri, sys_drm_root=drm, icd_dir=icd)
+            self.assertTrue(res_no_icd["has_render_node"])
+            self.assertFalse(res_no_icd["available"])
+            self.assertEqual(res_no_icd["vendor"], "intel")
+            self.assertEqual(res_no_icd["icd_package"], "mesa-vulkan-intel")
+
+            # With ICD JSON present -> Vulkan ready
+            (icd / "intel_icd.x86_64.json").write_text("{}", encoding="utf-8")
+            res_ready = detect_vulkan_gpu(dri_root=dri, sys_drm_root=drm, icd_dir=icd)
+            self.assertTrue(res_ready["available"])
+            self.assertEqual(res_ready["vendor"], "intel")
+
+    def test_persistent_whisper_server_http_inference_and_flag_building(self) -> None:
+        import http.server
+        import json
+        import socketserver
+        from app.prompter_engine import (
+            WHISPER_AUDIO_CTX_SHORT,
+            PrompterTracker,
+            WhisperSpeechWorker,
+            _build_multipart_form_data,
+            _encode_pcm16_wav_bytes,
+            _parse_whisper_server_response,
+        )
+
+        # Verify in-memory WAV encoding & multipart builder
+        audio = np.linspace(-0.25, 0.25, 8000, dtype=np.float32)
+        wav_bytes = _encode_pcm16_wav_bytes(audio)
+        self.assertTrue(wav_bytes.startswith(b"RIFF"))
+        self.assertIn(b"WAVE", wav_bytes[:16])
+
+        body, ctype = _build_multipart_form_data(
+            fields={"temperature": "0.0", "prompt": "hello world"},
+            file_field="file",
+            filename="chunk.wav",
+            file_bytes=wav_bytes,
+        )
+        self.assertIn("multipart/form-data; boundary=", ctype)
+        self.assertIn(b'name="prompt"', body)
+        self.assertIn(b"hello world", body)
+        self.assertIn(b'filename="chunk.wav"', body)
+
+        self.assertEqual(_parse_whisper_server_response(b'{"text": "  hello studio  "}'), "hello studio")
+        self.assertEqual(_parse_whisper_server_response(b"plain text fallback"), "plain text fallback")
+
+        # Spin up a tiny mock whisper-server HTTP endpoint on loopback
+        received_requests: list[bytes] = []
+
+        class _MockWhisperHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                received_requests.append(self.rfile.read(length))
+                payload = json.dumps({"text": "welcome to the studio"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, _format: str, *_args) -> None:
+                pass
+
+        class _DummyProc:
+            def poll(self):
+                return None
+
+        tracker = PrompterTracker()
+        tracker.set_text("Welcome to the studio recording session.")
+        worker = WhisperSpeechWorker(tracker=tracker, model_name="tiny.en-q5_1")
+        worker._backend_name = "whisper-server"
+        worker._server_binary = "/storage/.alpine-recorder/whisper/bin/whisper-server"
+        worker._cli_model_path = Path("/storage/.alpine-recorder/whisper/ggml-tiny.en-q5_1.bin")
+        worker._binary_flags = {
+            "ok": True,
+            "audio_ctx": True,
+            "flash_attn": True,
+            "beam_size": True,
+            "best_of": True,
+            "no_fallback": True,
+            "language": True,
+            "vulkan_linked": True,
+        }
+        worker._use_vulkan_gpu = True
+
+        srv_cmd = worker._build_server_command(18080)
+        self.assertIn("-ac", srv_cmd)
+        self.assertIn(str(WHISPER_AUDIO_CTX_SHORT), srv_cmd)
+        self.assertIn("-fa", srv_cmd)
+        self.assertIn("-bs", srv_cmd)
+        self.assertIn("-nf", srv_cmd)
+        self.assertIn("-l", srv_cmd)
+        self.assertIn("en", srv_cmd)
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), _MockWhisperHandler)
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            worker._server_port = int(httpd.server_address[1])
+            worker._server_proc = _DummyProc()  # type: ignore[assignment]
+            text = worker._transcribe_buffer(audio, "Welcome to the studio")
+            self.assertEqual(text, "welcome to the studio")
+            self.assertEqual(len(received_requests), 1)
+            self.assertIn(b"RIFF", received_requests[0])
+            self.assertIn(b"Welcome to the studio", received_requests[0])
+        finally:
+            if worker._server_conn is not None:
+                worker._server_conn.close()
+                worker._server_conn = None
+            worker._server_proc = None
+            httpd.shutdown()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

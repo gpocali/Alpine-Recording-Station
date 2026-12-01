@@ -48,6 +48,7 @@ from app.prompter_engine import (
     MIN_LOOKAHEAD_WORDS,
     MIN_PROMPTER_FONT_SIZE,
     WHISPER_MODEL_OPTIONS,
+    detect_vulkan_gpu,
     detect_whisper_backend,
     install_whisper_all,
 )
@@ -497,7 +498,8 @@ class SettingsDialog(QDialog):
             "background-color: #238636; color: #FFFFFF; font-weight: bold;"
         )
         self.btn_install_whisper.setToolTip(
-            "Download the selected Whisper GGML model and install whisper-cli onto persistent /storage/.alpine-recorder/whisper/"
+            "Download the selected Whisper GGML model and build optimized whisper-server & whisper-cli "
+            "(Native SIMD + auto Vulkan iGPU) onto persistent /storage/.alpine-recorder/whisper/"
         )
         self.btn_install_whisper.clicked.connect(self._on_install_whisper_clicked)
         install_row.addWidget(self.btn_install_whisper)
@@ -523,22 +525,27 @@ class SettingsDialog(QDialog):
     def _refresh_whisper_status(self) -> None:
         if not hasattr(self, "whisper_status_label"):
             return
-        selected_model = str(self.prompter_model_combo.currentData() or "tiny.en")
+        selected_model = str(self.prompter_model_combo.currentData() or "tiny.en-q5_1")
         backend_info = detect_whisper_backend(
             model_name=selected_model,
             custom_binary=str(getattr(self.config_manager.settings, "prompter_whisper_binary", "") or ""),
             storage_dir=self.config_manager.storage_dir,
         )
-        self.whisper_status_label.setText(
-            f"Whisper Backend Status: {backend_info.get('detail', 'Unknown')}"
-        )
+        vk_info = detect_vulkan_gpu()
+        status_lines = [f"Whisper Backend Status: {backend_info.get('detail', 'Unknown')}"]
+        if vk_info.get("has_render_node"):
+            status_lines.append(f"iGPU Acceleration: {vk_info.get('detail', '')}")
+        self.whisper_status_label.setText("\n".join(status_lines))
         if backend_info.get("available"):
             self.whisper_status_label.setStyleSheet(
                 "background-color: #0F2D1E; color: #7EE787; padding: 10px; "
                 "border-radius: 6px; border: 1px solid #2EA043; font-weight: 600;"
             )
             if not self._whisper_installing:
-                self.btn_install_whisper.setText("✓ Whisper Ready (Re-verify / Download Model)")
+                if backend_info.get("backend") == "whisper-cli":
+                    self.btn_install_whisper.setText("⚡ Upgrade to Persistent whisper-server")
+                else:
+                    self.btn_install_whisper.setText("✓ Whisper Ready (Re-verify / Download Model)")
         else:
             self.whisper_status_label.setStyleSheet(
                 "background-color: #19150B; color: #F2CC60; padding: 10px; "
