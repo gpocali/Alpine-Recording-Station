@@ -3995,6 +3995,63 @@ class TestWhisperRealtimeOptimizations(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_whisper_doctor_report_states(self) -> None:
+        from app.prompter_engine import format_whisper_doctor_report
+
+        # 1. Neither installed nor enabled -> skip
+        lvl, lines = format_whisper_doctor_report(
+            ai_enabled=False,
+            model_name="tiny.en-q5_1",
+            backend_info={"available": False, "backend": "none", "detail": "none"},
+            vulkan_info={"available": False, "has_render_node": False, "vendor": "none", "detail": "no gpu"},
+        )
+        self.assertEqual(lvl, "skip")
+        self.assertIn("not installed or enabled", lines[0])
+
+        # 2. Enabled in settings but missing engine/model -> error
+        lvl_err, lines_err = format_whisper_doctor_report(
+            ai_enabled=True,
+            model_name="tiny.en-q5_1",
+            backend_info={"available": False, "backend": "none", "detail": "missing"},
+            vulkan_info={"available": False, "has_render_node": False, "vendor": "none", "detail": "no gpu"},
+        )
+        self.assertEqual(lvl_err, "error")
+        self.assertTrue(any("install-whisper" in ln for ln in lines_err))
+
+        # 3. Persistent whisper-server + Vulkan iGPU active -> ok
+        lvl_ok, lines_ok = format_whisper_doctor_report(
+            ai_enabled=True,
+            model_name="tiny.en-q5_1",
+            backend_info={
+                "available": True,
+                "backend": "whisper-server",
+                "binary": "/storage/.alpine-recorder/whisper/bin/whisper-server",
+                "detail": "whisper.cpp Persistent Server",
+            },
+            vulkan_info={"available": True, "has_render_node": True, "vendor": "intel", "detail": "Vulkan iGPU ready"},
+            binary_flags={"ok": True, "audio_ctx": True, "flash_attn": True, "vulkan_linked": True},
+        )
+        self.assertEqual(lvl_ok, "ok")
+        self.assertTrue(any("Vulkan iGPU offload ACTIVE" in ln for ln in lines_ok))
+        self.assertTrue(any("-ac 384" in ln and "FlashAttn" in ln for ln in lines_ok))
+
+        # 4. Legacy whisper-cli -> warn recommending rebuild
+        lvl_warn, lines_warn = format_whisper_doctor_report(
+            ai_enabled=True,
+            model_name="tiny.en",
+            backend_info={
+                "available": True,
+                "backend": "whisper-cli",
+                "binary": "/storage/.alpine-recorder/whisper/bin/whisper-cli",
+                "detail": "whisper.cpp CLI",
+            },
+            vulkan_info={"available": False, "has_render_node": False, "vendor": "none", "detail": "CPU-only"},
+            binary_flags={"ok": True, "audio_ctx": False, "flash_attn": False, "vulkan_linked": False},
+        )
+        self.assertEqual(lvl_warn, "warn")
+        self.assertTrue(any("--rebuild" in ln for ln in lines_warn))
+        self.assertTrue(any("tiny.en-q5_1" in ln for ln in lines_warn))
+
 
 if __name__ == "__main__":
     unittest.main()

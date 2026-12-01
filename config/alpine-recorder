@@ -298,6 +298,33 @@ run_doctor() {
         fi
     fi
 
+    # 5c. Check optional Prompter Whisper AI & Vulkan iGPU acceleration (if installed or enabled)
+    if command -v python3 >/dev/null 2>&1; then
+        whisper_doc_out="$(PYTHONPATH="${APP_DIR}" python3 -m app.prompter_engine doctor 2>/dev/null || true)"
+        if [ -n "${whisper_doc_out}" ]; then
+            whisper_level="$(printf "%s\n" "${whisper_doc_out}" | head -n 1 | sed 's/^LEVEL=//')"
+            whisper_body="$(printf "%s\n" "${whisper_doc_out}" | tail -n +2)"
+            case "${whisper_level}" in
+                skip)
+                    log_info "$(printf "%s\n" "${whisper_body}" | head -n 1)"
+                    ;;
+                ok)
+                    log_ok "Prompter Whisper AI verified:"
+                    printf "%s\n" "${whisper_body}" | sed 's/^/       /'
+                    ;;
+                warn)
+                    log_warn "Prompter Whisper AI detected with optimization/setup notices:"
+                    printf "%s\n" "${whisper_body}" | sed 's/^/       /'
+                    ;;
+                error)
+                    log_err "Prompter Whisper AI is enabled in settings but not ready:"
+                    printf "%s\n" "${whisper_body}" | sed 's/^/       /'
+                    issues=$((issues + 1))
+                    ;;
+            esac
+        fi
+    fi
+
     # 6. Check /storage directory, mount status, and persistent APK cache
     mkdir -p /storage 2>/dev/null || true
     if ! mountpoint -q /storage 2>/dev/null; then

@@ -2112,8 +2112,138 @@ def install_whisper_all(
     return (True, f"Installed Whisper AI ({model_name}) — {msg_bin}")
 
 
+def format_whisper_doctor_report(
+    storage_dir: Optional[Path] = None,
+    etc_config_dir: Optional[Path] = None,
+    ai_enabled: Optional[bool] = None,
+    model_name: Optional[str] = None,
+    custom_binary: Optional[str] = None,
+    backend_info: Optional[Dict[str, Any]] = None,
+    vulkan_info: Optional[Dict[str, Any]] = None,
+    binary_flags: Optional[Dict[str, bool]] = None,
+) -> Tuple[str, List[str]]:
+    """Build a diagnostic report for ``alpine-recorder doctor``.
+
+    Returns ``(level, lines)`` where ``level`` is one of:
+    - ``"skip"``: Whisper AI is neither installed nor enabled.
+    - ``"ok"``: Whisper AI is installed/ready with optimal settings.
+    - ``"warn"``: Whisper AI is installed, with an optimization suggestion.
+    - ``"error"``: Whisper AI is enabled in settings but unavailable/broken.
+    """
+    if ai_enabled is None or model_name is None or custom_binary is None:
+        try:
+            from app.config_manager import ConfigManager
+
+            cm = ConfigManager(
+                storage_dir=str(storage_dir) if storage_dir is not None else "/storage",
+                etc_config_dir=str(etc_config_dir) if etc_config_dir is not None else "/etc/alpine-recorder",
+            )
+            s = cm.settings
+            if ai_enabled is None:
+                ai_enabled = bool(getattr(s, "prompter_ai_enabled", False))
+            if model_name is None:
+                model_name = str(getattr(s, "prompter_whisper_model", "tiny.en") or "tiny.en")
+            if custom_binary is None:
+                custom_binary = str(getattr(s, "prompter_whisper_binary", "") or "")
+        except Exception:
+            if ai_enabled is None:
+                ai_enabled = False
+            if model_name is None:
+                model_name = "tiny.en"
+            if custom_binary is None:
+                custom_binary = ""
+
+    info = (
+        backend_info
+        if backend_info is not None
+        else detect_whisper_backend(
+            model_name=model_name,
+            custom_binary=custom_binary,
+            storage_dir=storage_dir,
+        )
+    )
+    vk = vulkan_info if vulkan_info is not None else detect_vulkan_gpu()
+
+    backend = str(info.get("backend") or "none")
+    available = bool(info.get("available"))
+    installed = backend != "none"
+
+    if not ai_enabled and not installed:
+        return (
+            "skip",
+            [
+                "Optional Prompter Whisper AI is not installed or enabled "
+                "(run 'alpine-recorder install-whisper' to set up)."
+            ],
+        )
+
+    lines: List[str] = []
+    state_str = "Enabled" if ai_enabled else "Installed (currently disabled in settings)"
+    lines.append(f"State:   {state_str} | Model: {model_name}")
+    lines.append(f"Backend: {info.get('detail', backend)}")
+
+    if not available:
+        level = "error" if ai_enabled else "warn"
+        lines.append(
+            "Action:  Run 'alpine-recorder install-whisper --model "
+            f"{model_name}' to install the missing engine or model."
+        )
+        return (level, lines)
+
+    level = "ok"
+    if backend in ("whisper-server", "whisper-cli"):
+        bin_path = str(info.get("binary") or "")
+        flags = (
+            binary_flags
+            if binary_flags is not None
+            else (_probe_binary_flags(bin_path) if bin_path else {})
+        )
+        vk_ready = bool(vk.get("available"))
+        vk_linked = bool(flags.get("vulkan_linked"))
+        gpu_active = vk_ready and vk_linked
+        threads = _compute_whisper_threads(use_gpu=gpu_active)
+
+        opt_features: List[str] = [f"{threads} CPU thread(s)", "nice +10"]
+        if flags.get("audio_ctx"):
+            opt_features.append(f"-ac {WHISPER_AUDIO_CTX_SHORT}")
+        if flags.get("flash_attn"):
+            opt_features.append("FlashAttn")
+
+        if gpu_active:
+            lines.append(
+                f"Accel:   Vulkan iGPU offload ACTIVE ({vk.get('vendor', 'gpu')}) | {', '.join(opt_features)}"
+            )
+        elif vk.get("has_render_node"):
+            if not vk_ready:
+                lines.append(
+                    f"Accel:   CPU-only ({', '.join(opt_features)}) | {vk.get('detail', 'Vulkan ICD not installed')}"
+                )
+            else:
+                lines.append(
+                    f"Accel:   CPU-only ({', '.join(opt_features)}) | Vulkan iGPU present ({vk.get('vendor', 'gpu')}), "
+                    "binary not built with Vulkan (run 'alpine-recorder install-whisper --rebuild' to enable)"
+                )
+        else:
+            lines.append(f"Accel:   Native CPU ({', '.join(opt_features)}) | {vk.get('detail', 'no iGPU render node')}")
+
+        if backend == "whisper-cli":
+            level = "warn"
+            lines.append(
+                "Tip:     Using legacy per-chunk whisper-cli; run 'alpine-recorder install-whisper --rebuild' "
+                "for persistent whisper-server (eliminates per-chunk model reloads)."
+            )
+        if "-q" not in model_name.lower() and model_name in ("tiny.en", "base.en", "small.en", "tiny", "base"):
+            lines.append(
+                f"Tip:     For fanless/low-power CPUs, quantized '{model_name}-q5_1' cuts RAM bandwidth in half."
+            )
+    else:
+        lines.append(f"Accel:   {vk.get('detail', 'Python Whisper backend')}")
+
+    return (level, lines)
+
+
 def run_whisper_installer_cli(argv: Optional[List[str]] = None) -> int:
-    """CLI entrypoint: python3 -m app.prompter_engine install-whisper [--model tiny.en-q5_1]."""
+    """CLI entrypoint: python3 -m app.prompter_engine install-whisper|status|doctor."""
     import argparse
     import sys
 
@@ -2125,7 +2255,7 @@ def run_whisper_installer_cli(argv: Optional[List[str]] = None) -> int:
         "command",
         nargs="?",
         default="install-whisper",
-        choices=["install-whisper", "status"],
+        choices=["install-whisper", "status", "doctor"],
     )
     parser.add_argument(
         "--model",
@@ -2159,6 +2289,13 @@ def run_whisper_installer_cli(argv: Optional[List[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     storage_p = Path(args.storage_dir)
+
+    if args.command == "doctor":
+        level, lines = format_whisper_doctor_report(storage_dir=storage_p)
+        print(f"LEVEL={level}")
+        for line in lines:
+            print(line)
+        return 1 if level == "error" else 0
 
     if args.command == "status":
         info = detect_whisper_backend(model_name=args.model, storage_dir=storage_p)
