@@ -60,18 +60,11 @@ from app.config_manager import (
 from app.network_info import get_lan_ip_addresses, get_primary_ip_display
 from app.prompter_engine import (
     DEFAULT_AUTOSCROLL_SPEED,
-    DEFAULT_LOOKAHEAD_WORDS,
     DEFAULT_PROMPTER_FONT_SIZE,
     MAX_AUTOSCROLL_SPEED,
-    MAX_LOOKAHEAD_WORDS,
     MAX_PROMPTER_FONT_SIZE,
     MIN_AUTOSCROLL_SPEED,
-    MIN_LOOKAHEAD_WORDS,
     MIN_PROMPTER_FONT_SIZE,
-    WHISPER_MODEL_OPTIONS,
-    detect_vulkan_gpu,
-    detect_whisper_backend,
-    install_whisper_all,
     sanitize_script_html,
 )
 from app.qr_code import encode_qr_matrix, qr_matrix_to_svg
@@ -730,15 +723,6 @@ class RemoteProducerServer:
             storage_dir=config_manager.storage_dir,
             on_persist_lbu=config_manager.trigger_lbu_commit_async,
         )
-        self._whisper_lock = threading.Lock()
-        self._whisper_cancel_event = threading.Event()
-        self._whisper_install_state: Dict[str, Any] = {
-            "installing": False,
-            "progress": 0,
-            "status": "",
-            "ok": None,
-            "model": "",
-        }
         self.host = host
         self._configured_port = (
             port if port is not None else int(getattr(config_manager.settings, "remote_producer_port", 8443))
@@ -1822,83 +1806,6 @@ class RemoteProducerServer:
         timer.daemon = True
         timer.start()
 
-    def _build_whisper_status_payload(self, model_name: Optional[str] = None) -> Dict[str, Any]:
-        s = self.config_manager.settings
-        target_model = str(
-            model_name
-            or getattr(s, "prompter_whisper_model", "tiny.en")
-            or "tiny.en"
-        ).strip()
-        backend_info = detect_whisper_backend(
-            model_name=target_model,
-            custom_binary=str(getattr(s, "prompter_whisper_binary", "") or ""),
-            storage_dir=self.config_manager.storage_dir,
-        )
-        vk_info = detect_vulkan_gpu()
-        with self._whisper_lock:
-            install_state = dict(self._whisper_install_state)
-        return {
-            "model": target_model,
-            "backend": backend_info,
-            "vulkan": vk_info,
-            "install": install_state,
-        }
-
-    def _start_whisper_install(self, model_name: str) -> Tuple[bool, str]:
-        target_model = str(model_name or "tiny.en").strip() or "tiny.en"
-        valid_models = {k for k, _ in WHISPER_MODEL_OPTIONS}
-        if target_model not in valid_models:
-            return (False, f"Unsupported Whisper model: {target_model}")
-
-        with self._whisper_lock:
-            if self._whisper_install_state.get("installing"):
-                return (False, "Whisper AI installation is already in progress.")
-            self._whisper_cancel_event.clear()
-            self._whisper_install_state = {
-                "installing": True,
-                "progress": 0,
-                "status": f"Starting Whisper AI installation ({target_model})...",
-                "ok": None,
-                "model": target_model,
-            }
-
-        custom_bin = str(getattr(self.config_manager.settings, "prompter_whisper_binary", "") or "")
-        storage_dir = self.config_manager.storage_dir
-
-        def _on_progress(pct: int, txt: str) -> None:
-            with self._whisper_lock:
-                self._whisper_install_state["progress"] = max(0, min(100, int(pct)))
-                self._whisper_install_state["status"] = str(txt)
-
-        def _worker() -> None:
-            try:
-                ok, msg = install_whisper_all(
-                    model_name=target_model,
-                    storage_dir=storage_dir,
-                    custom_binary=custom_bin,
-                    on_progress=_on_progress,
-                    cancel_event=self._whisper_cancel_event,
-                )
-            except Exception as exc:
-                ok, msg = False, f"Whisper installation error: {exc}"
-            with self._whisper_lock:
-                self._whisper_install_state["installing"] = False
-                self._whisper_install_state["ok"] = bool(ok)
-                self._whisper_install_state["status"] = str(msg)
-                if ok:
-                    self._whisper_install_state["progress"] = 100
-
-        threading.Thread(target=_worker, daemon=True, name="WhisperInstallerWebAdmin").start()
-        return (True, f"Started Whisper AI installation for '{target_model}'.")
-
-    def _cancel_whisper_install(self) -> Tuple[bool, str]:
-        with self._whisper_lock:
-            if not self._whisper_install_state.get("installing"):
-                return (False, "No Whisper installation is currently running.")
-            self._whisper_cancel_event.set()
-            self._whisper_install_state["status"] = "Cancelling Whisper installation..."
-        return (True, "Cancellation requested.")
-
     def _build_ssl_summary_dict(self) -> Dict[str, Any]:
         info = self.certificate_info
         s = self.config_manager.settings
@@ -1997,26 +1904,19 @@ class RemoteProducerServer:
                 "auto_pause_session_timeouts": [[float(v), lbl] for v, lbl in AUTO_PAUSE_SESSION_TIMEOUT_OPTIONS],
                 "clock_time_formats": [[k, lbl] for k, lbl in CLOCK_TIME_FORMAT_OPTIONS],
                 "clock_date_formats": [[k, lbl] for k, lbl in CLOCK_DATE_FORMAT_OPTIONS],
-                "whisper_models": [[k, lbl] for k, lbl in WHISPER_MODEL_OPTIONS],
             },
             "storage": self._build_storage_dict(),
             "prompter_settings": {
-                "prompter_ai_enabled": bool(getattr(s, "prompter_ai_enabled", False)),
-                "prompter_lookahead_words": int(getattr(s, "prompter_lookahead_words", DEFAULT_LOOKAHEAD_WORDS) or DEFAULT_LOOKAHEAD_WORDS),
-                "prompter_whisper_model": str(getattr(s, "prompter_whisper_model", "tiny.en") or "tiny.en"),
                 "prompter_font_size": int(getattr(s, "prompter_font_size", DEFAULT_PROMPTER_FONT_SIZE) or DEFAULT_PROMPTER_FONT_SIZE),
                 "prompter_scroll_mode": str(getattr(s, "prompter_scroll_mode", "direct") or "direct"),
                 "prompter_autoscroll_speed": float(getattr(s, "prompter_autoscroll_speed", DEFAULT_AUTOSCROLL_SPEED) or DEFAULT_AUTOSCROLL_SPEED),
                 "limits": {
-                    "min_lookahead": int(MIN_LOOKAHEAD_WORDS),
-                    "max_lookahead": int(MAX_LOOKAHEAD_WORDS),
                     "min_font": int(MIN_PROMPTER_FONT_SIZE),
                     "max_font": int(MAX_PROMPTER_FONT_SIZE),
                     "min_speed": float(MIN_AUTOSCROLL_SPEED),
                     "max_speed": float(MAX_AUTOSCROLL_SPEED),
                 },
             },
-            "whisper": self._build_whisper_status_payload(),
             "samba": {
                 "users": self.samba_manager.list_users(),
                 "system_available": bool(self.samba_manager.is_system_samba_available),
@@ -2171,18 +2071,6 @@ class RemoteProducerServer:
                 return
             force_probe = (query.get("rescan") or ["0"])[0].strip().lower() in ("1", "true", "yes")
             self._send_json(handler, HTTPStatus.OK, self._build_admin_settings_payload(force_probe=force_probe))
-            return
-
-        if path == "/api/admin/whisper/status":
-            if not self._is_same_origin_request(handler):
-                self._send_json(handler, HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin request rejected"})
-                return
-            if self._require_admin(handler, query) is None:
-                return
-            req_model = (query.get("model") or [""])[0].strip() or None
-            payload = self._build_whisper_status_payload(model_name=req_model)
-            payload["ok"] = True
-            self._send_json(handler, HTTPStatus.OK, payload)
             return
 
         if path == "/api/qr.svg":
@@ -2661,17 +2549,6 @@ class RemoteProducerServer:
             data = self._parse_post_json(handler, raw_body)
             s = self.config_manager.settings
             try:
-                if "prompter_ai_enabled" in data:
-                    s.prompter_ai_enabled = bool(data["prompter_ai_enabled"])
-                if "prompter_lookahead_words" in data:
-                    lw = int(data["prompter_lookahead_words"])
-                    s.prompter_lookahead_words = max(MIN_LOOKAHEAD_WORDS, min(MAX_LOOKAHEAD_WORDS, lw))
-                if "prompter_whisper_model" in data:
-                    wm = str(data["prompter_whisper_model"] or "tiny.en").strip()
-                    valid_models = {k for k, _ in WHISPER_MODEL_OPTIONS}
-                    if wm not in valid_models:
-                        raise ValueError(f"Unsupported Whisper model: {wm}")
-                    s.prompter_whisper_model = wm
                 if "prompter_font_size" in data:
                     fs = int(data["prompter_font_size"])
                     s.prompter_font_size = max(MIN_PROMPTER_FONT_SIZE, min(MAX_PROMPTER_FONT_SIZE, fs))
@@ -2697,42 +2574,8 @@ class RemoteProducerServer:
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "message": "Prompter and Whisper AI settings saved.",
-                    "whisper": self._build_whisper_status_payload(),
+                    "message": "Prompter settings saved.",
                 },
-            )
-            return
-
-        if path == "/api/admin/whisper/install":
-            if self._require_admin(handler, query) is None:
-                return
-            data = self._parse_post_json(handler, raw_body)
-            model_name = str(
-                data.get("model")
-                or getattr(self.config_manager.settings, "prompter_whisper_model", "tiny.en")
-                or "tiny.en"
-            ).strip()
-            ok, msg = self._start_whisper_install(model_name)
-            self._send_json(
-                handler,
-                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
-                {
-                    "ok": ok,
-                    "message": msg if ok else "",
-                    "error": "" if ok else msg,
-                    "whisper": self._build_whisper_status_payload(model_name=model_name),
-                },
-            )
-            return
-
-        if path == "/api/admin/whisper/cancel":
-            if self._require_admin(handler, query) is None:
-                return
-            ok, msg = self._cancel_whisper_install()
-            self._send_json(
-                handler,
-                HTTPStatus.OK,
-                {"ok": ok, "message": msg, "whisper": self._build_whisper_status_payload()},
             )
             return
 
@@ -4375,15 +4218,15 @@ dialog.confirm-dialog p {{
           <button type="button" class="rte-btn" data-color="#7EE787" style="color:#7EE787;" title="Green Cue">Green</button>
           <button type="button" class="rte-btn" data-color="#FF7B72" style="color:#FF7B72;" title="Red Warning">Red</button>
           <span class="rte-sep"></span>
-          <button type="button" class="rte-btn" data-insert="(pause)" title="Insert non-spoken (cue) excluded from AI lookahead">(Cue)</button>
-          <button type="button" class="rte-btn" data-insert="[direction]" title="Insert non-spoken [note] excluded from AI lookahead">[Note]</button>
-          <button type="button" class="rte-btn" data-insert="{{SFX}}" title="Insert non-spoken {{SFX}} excluded from AI lookahead">{{SFX}}</button>
+          <button type="button" class="rte-btn" data-insert="(pause)" title="Insert non-spoken (cue)">(Cue)</button>
+          <button type="button" class="rte-btn" data-insert="[direction]" title="Insert non-spoken [note]">[Note]</button>
+          <button type="button" class="rte-btn" data-insert="{{SFX}}" title="Insert non-spoken {{SFX}}">{{SFX}}</button>
           <span class="rte-sep"></span>
           <button type="button" class="rte-btn" data-cmd="removeFormat" title="Clear Formatting">Clear</button>
         </div>
         <div id="script-editor" class="rte-editor" contenteditable="true" spellcheck="true" aria-label="Rich text teleprompter script editor"></div>
         <div class="script-actions-row">
-          <span id="script-status-msg" style="font-size:12px; color:#8B949E;">Saved to /storage/&lt;Project&gt;/script.html. Text in (...), [...], and {{...}} is excluded from Whisper AI lookahead. Edits preserve talent reading position.</span>
+          <span id="script-status-msg" style="font-size:12px; color:#8B949E;">Saved to /storage/&lt;Project&gt;/script.html. Text in (...), [...], and {{...}} is styled as non-spoken cues. Edits preserve talent reading position.</span>
           <button type="button" class="btn-save-inline" id="btn-save-script">Save &amp; Sync to Prompter</button>
         </div>
       </div>
@@ -4431,7 +4274,7 @@ dialog.confirm-dialog p {{
 
         <nav class="sub-nav-tabs" role="tablist" aria-label="Settings categories">
           <button type="button" class="sub-tab-btn active" id="subtab-audio" role="tab" aria-selected="true" aria-controls="settings-pane-audio">Audio &amp; Recording</button>
-          <button type="button" class="sub-tab-btn" id="subtab-prompter" role="tab" aria-selected="false" aria-controls="settings-pane-prompter">Prompter &amp; Whisper AI</button>
+          <button type="button" class="sub-tab-btn" id="subtab-prompter" role="tab" aria-selected="false" aria-controls="settings-pane-prompter">Prompter</button>
           <button type="button" class="sub-tab-btn" id="subtab-samba" role="tab" aria-selected="false" aria-controls="settings-pane-samba">Samba Share</button>
           <button type="button" class="sub-tab-btn" id="subtab-remote" role="tab" aria-selected="false" aria-controls="settings-pane-remote">Remote Producer &amp; SSL</button>
           <button type="button" class="sub-tab-btn" id="subtab-webusers" role="tab" aria-selected="false" aria-controls="settings-pane-webusers">Web UI Logins</button>
@@ -4521,34 +4364,19 @@ dialog.confirm-dialog p {{
           </div>
         </div>
 
-        <!-- Sub-Tab 2: Prompter & Whisper AI Settings -->
+        <!-- Sub-Tab 2: Prompter Settings -->
         <div id="settings-pane-prompter" role="tabpanel" style="display:none;">
           <p style="margin:0 0 12px; font-size:12px; color:#8B949E;">
-            Configure the Talent Teleprompter display, manual/autoscroll behavior, and optional local Whisper AI voice tracking.
-            Text in (parentheses), [brackets], or {{curly brackets}} is automatically excluded from AI lookahead.
+            Configure the Talent Teleprompter display, text size, and Direct / Autoscroll behavior.
+            Text in (parentheses), [brackets], or {{curly brackets}} is styled as non-spoken cues.
           </p>
           <div class="settings-form-grid">
-            <div class="settings-field">
-              <label for="set-prompter-ai">Whisper AI Voice Tracking</label>
-              <select id="set-prompter-ai" class="select-input">
-                <option value="false">Disabled (Manual / Autoscroll Only)</option>
-                <option value="true">Enabled (Whisper AI Voice-Tracking Auto-Scroll)</option>
-              </select>
-            </div>
-            <div class="settings-field">
-              <label for="set-prompter-lookahead">AI Lookahead Window (spoken words)</label>
-              <input type="number" id="set-prompter-lookahead" class="text-input mono-input" min="3" max="40" value="12">
-            </div>
-            <div class="settings-field">
-              <label for="set-prompter-model">Whisper AI Model</label>
-              <select id="set-prompter-model" class="select-input"></select>
-            </div>
             <div class="settings-field">
               <label for="set-prompter-font">Default Prompter Text Size (pt)</label>
               <input type="number" id="set-prompter-font" class="text-input mono-input" min="16" max="96" value="36">
             </div>
             <div class="settings-field">
-              <label for="set-prompter-scroll-mode">Default Manual Scroll Mode</label>
+              <label for="set-prompter-scroll-mode">Default Scroll Mode</label>
               <select id="set-prompter-scroll-mode" class="select-input">
                 <option value="direct">Direct Navigation (Up/Down &amp; Wheel scroll directly)</option>
                 <option value="autoscroll">Autoscroll Cruise (Up/Down &amp; Wheel adjust speed)</option>
@@ -4560,17 +4388,10 @@ dialog.confirm-dialog p {{
             </div>
           </div>
 
-          <div class="info-box" id="whisper-status-box">Checking Whisper AI backend status...</div>
-          <div class="progress-track" id="whisper-progress-track">
-            <div class="progress-fill" id="whisper-progress-fill"></div>
-          </div>
           <div class="settings-feedback" id="prompter-settings-feedback" role="status"></div>
 
           <div class="settings-actions">
-            <div class="settings-btn-group">
-              <button type="button" class="btn-success" id="btn-install-whisper">↓ Install / Download Whisper AI &amp; Model</button>
-              <button type="button" class="btn-subtle" id="btn-cancel-whisper" style="display:none;">Cancel Install</button>
-            </div>
+            <div></div>
             <button type="button" class="btn-save-inline" id="btn-save-prompter-settings">Save Prompter Settings</button>
           </div>
         </div>
@@ -5038,7 +4859,6 @@ dialog.confirm-dialog p {{
       authKind = "";
       authUser = "";
       authRole = "";
-      stopWhisperPoll();
       loginView.style.display = "block";
       consoleView.style.display = "none";
       btnLogout.style.display = "none";
@@ -6190,7 +6010,6 @@ dialog.confirm-dialog p {{
   // Admin Remote Settings Menus
   // ------------------------------------------------------------------
   let adminSettingsCache = null;
-  let whisperPollTimer = null;
   let selectedSambaUser = "";
   let selectedWebUser = "";
 
@@ -6234,19 +6053,11 @@ dialog.confirm-dialog p {{
   const btnRescanAudio = document.getElementById("btn-rescan-audio");
   const btnSaveAudioSettings = document.getElementById("btn-save-audio-settings");
 
-  // Prompter & Whisper AI elements
-  const setPrompterAi = document.getElementById("set-prompter-ai");
-  const setPrompterLookahead = document.getElementById("set-prompter-lookahead");
-  const setPrompterModel = document.getElementById("set-prompter-model");
+  // Prompter elements
   const setPrompterFont = document.getElementById("set-prompter-font");
   const setPrompterScrollMode = document.getElementById("set-prompter-scroll-mode");
   const setPrompterSpeed = document.getElementById("set-prompter-speed");
-  const whisperStatusBox = document.getElementById("whisper-status-box");
-  const whisperProgressTrack = document.getElementById("whisper-progress-track");
-  const whisperProgressFill = document.getElementById("whisper-progress-fill");
   const prompterSettingsFeedback = document.getElementById("prompter-settings-feedback");
-  const btnInstallWhisper = document.getElementById("btn-install-whisper");
-  const btnCancelWhisper = document.getElementById("btn-cancel-whisper");
   const btnSavePrompterSettings = document.getElementById("btn-save-prompter-settings");
 
   // Samba Share elements
@@ -6518,70 +6329,6 @@ dialog.confirm-dialog p {{
       "info-box mono-pre " + (st.level === "full" || st.level === "critical" ? "info-err" : (st.level === "warning" ? "info-warn" : "info-blue"));
   }}
 
-  function renderWhisperStatus(w) {{
-    if (!w) return;
-    const backend = w.backend || {{}};
-    const vk = w.vulkan || {{}};
-    const inst = w.install || {{}};
-    const lines = ["Whisper Backend Status: " + (backend.detail || "Unknown")];
-    if (vk.has_render_node) {{
-      lines.push("iGPU Acceleration: " + (vk.detail || ""));
-    }}
-    if (inst.installing) {{
-      whisperStatusBox.textContent = inst.status || "Installing Whisper AI...";
-      whisperStatusBox.className = "info-box info-blue";
-      whisperProgressTrack.style.display = "block";
-      whisperProgressFill.style.width = Math.max(0, Math.min(100, Number(inst.progress || 0))) + "%";
-      btnInstallWhisper.disabled = true;
-      btnInstallWhisper.textContent = "Installing Whisper AI...";
-      btnCancelWhisper.style.display = "inline-block";
-      startWhisperPoll();
-      return;
-    }}
-    stopWhisperPoll();
-    whisperProgressTrack.style.display = "none";
-    btnInstallWhisper.disabled = false;
-    btnCancelWhisper.style.display = "none";
-    if (inst.ok === false && inst.status) {{
-      lines.push("Last Install Notice: " + inst.status);
-    }}
-    whisperStatusBox.textContent = lines.join("\\n");
-    if (backend.available) {{
-      whisperStatusBox.className = "info-box info-ok mono-pre";
-      btnInstallWhisper.textContent = backend.backend === "whisper-cli"
-        ? "⚡ Upgrade to Persistent whisper-server"
-        : "✓ Whisper Ready (Re-verify / Download Model)";
-    }} else {{
-      whisperStatusBox.className = "info-box info-warn mono-pre";
-      btnInstallWhisper.textContent = "↓ Install / Download Whisper AI & Model";
-    }}
-  }}
-
-  function startWhisperPoll() {{
-    if (whisperPollTimer) return;
-    whisperPollTimer = setInterval(async function() {{
-      if (!isAdminUser()) {{
-        stopWhisperPoll();
-        return;
-      }}
-      try {{
-        const model = setPrompterModel.value || "tiny.en";
-        const r = await fetch("/api/admin/whisper/status?model=" + encodeURIComponent(model), {{ cache: "no-store" }});
-        const d = await r.json();
-        if (r.ok && d.ok) {{
-          renderWhisperStatus(d);
-        }}
-      }} catch (_e) {{}}
-    }}, 1200);
-  }}
-
-  function stopWhisperPoll() {{
-    if (whisperPollTimer) {{
-      clearInterval(whisperPollTimer);
-      whisperPollTimer = null;
-    }}
-  }}
-
   function renderSambaUsersList(users) {{
     sambaUsersList.innerHTML = "";
     const list = Array.isArray(users) ? users : [];
@@ -6723,15 +6470,11 @@ dialog.confirm-dialog p {{
     setSelectOptions(setClockDate, opts.clock_date_formats || [], s.clock_date_format || "YYYY-MM-DD");
     updateDeviceCapabilitiesUi(true);
 
-    // Prompter & Whisper AI
+    // Prompter
     const ps = data.prompter_settings || {{}};
-    setPrompterAi.value = ps.prompter_ai_enabled ? "true" : "false";
-    setPrompterLookahead.value = String(ps.prompter_lookahead_words || 12);
-    setSelectOptions(setPrompterModel, opts.whisper_models || [], ps.prompter_whisper_model || "tiny.en");
     setPrompterFont.value = String(ps.prompter_font_size || 36);
     setPrompterScrollMode.value = ps.prompter_scroll_mode === "autoscroll" ? "autoscroll" : "direct";
     setPrompterSpeed.value = String(Math.round(Number(ps.prompter_autoscroll_speed || 45)));
-    renderWhisperStatus(data.whisper);
 
     // Samba, Remote Producer, SSL, Web Users
     renderSambaUsersList((data.samba && data.samba.users) || []);
@@ -6809,21 +6552,10 @@ dialog.confirm-dialog p {{
     }}
   }});
 
-  setPrompterModel.addEventListener("change", async function() {{
-    try {{
-      const r = await fetch("/api/admin/whisper/status?model=" + encodeURIComponent(setPrompterModel.value), {{ cache: "no-store" }});
-      const d = await r.json();
-      if (r.ok && d.ok) renderWhisperStatus(d);
-    }} catch (_e) {{}}
-  }});
-
   btnSavePrompterSettings.addEventListener("click", async function() {{
     btnSavePrompterSettings.disabled = true;
     try {{
       const payload = {{
-        prompter_ai_enabled: setPrompterAi.value === "true",
-        prompter_lookahead_words: Number(setPrompterLookahead.value),
-        prompter_whisper_model: setPrompterModel.value,
         prompter_font_size: Number(setPrompterFont.value),
         prompter_scroll_mode: setPrompterScrollMode.value,
         prompter_autoscroll_speed: Number(setPrompterSpeed.value)
@@ -6836,7 +6568,6 @@ dialog.confirm-dialog p {{
       const d = await r.json();
       if (r.ok && d.ok) {{
         setSettingsFeedback(prompterSettingsFeedback, "✓ " + (d.message || "Prompter settings saved."), false);
-        if (d.whisper) renderWhisperStatus(d.whisper);
       }} else {{
         setSettingsFeedback(prompterSettingsFeedback, d.error || "Failed to save prompter settings.", true);
       }}
@@ -6845,29 +6576,6 @@ dialog.confirm-dialog p {{
     }} finally {{
       btnSavePrompterSettings.disabled = false;
     }}
-  }});
-
-  btnInstallWhisper.addEventListener("click", async function() {{
-    try {{
-      const r = await fetch("/api/admin/whisper/install", {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ model: setPrompterModel.value }})
-      }});
-      const d = await r.json();
-      if (d.whisper) renderWhisperStatus(d.whisper);
-      setSettingsFeedback(prompterSettingsFeedback, d.ok ? d.message : (d.error || "Install failed."), !d.ok);
-    }} catch (_e) {{
-      setSettingsFeedback(prompterSettingsFeedback, "Network error starting Whisper install.", true);
-    }}
-  }});
-
-  btnCancelWhisper.addEventListener("click", async function() {{
-    try {{
-      const r = await fetch("/api/admin/whisper/cancel", {{ method: "POST" }});
-      const d = await r.json();
-      if (d.whisper) renderWhisperStatus(d.whisper);
-    }} catch (_e) {{}}
   }});
 
   // Samba handlers

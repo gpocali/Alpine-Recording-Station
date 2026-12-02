@@ -1,4 +1,4 @@
-"""Unit and integration tests for the Teleprompter, Whisper AI lookahead, script persistence, and local Web UI logins."""
+"""Unit and integration tests for the Teleprompter, script persistence, and local Web UI logins."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from app.audio_engine import AudioEngine
 from app.config_manager import ConfigManager
 from app.prompter_engine import (
     PrompterTracker,
-    WhisperSpeechWorker,
     extract_spoken_tokens,
     html_to_plain_text,
     sanitize_script_html,
@@ -79,30 +78,8 @@ class TestPrompterEngine(unittest.TestCase):
             self.assertIn(script[s], "([{")
             self.assertIn(script[e - 1], ")]}")
 
-    def test_lookahead_window_and_whisper_matching_excludes_directions(self) -> None:
-        tracker = PrompterTracker(lookahead_words=5)
-        text = (
-            "Welcome back (take a deep breath) to Alpine [pause 2s] Recording {music fades} "
-            "Station where audio quality matters every single day."
-        )
-        tracker.set_text(text, reset_cursor=True)
-        prompt = tracker.get_lookahead_prompt()
-        self.assertEqual(prompt, "Welcome back to Alpine Recording")
-        self.assertNotIn("breath", prompt)
-        self.assertNotIn("pause", prompt)
-        self.assertNotIn("music", prompt)
-
-        # Simulated Whisper transcript advances past bracketed cues smoothly
-        new_idx = tracker.match_transcript("welcome back to alpine")
-        self.assertEqual(new_idx, 4)
-        self.assertEqual(tracker.get_current_token().raw, "Recording")  # type: ignore[union-attr]
-
-        # Configurable lookahead size
-        tracker.lookahead_words = 3
-        self.assertEqual(tracker.get_lookahead_prompt(), "Recording Station where")
-
     def test_edit_script_without_losing_reading_position(self) -> None:
-        tracker = PrompterTracker(lookahead_words=10)
+        tracker = PrompterTracker()
         original = (
             "First paragraph opening copy for the broadcast. "
             "Second paragraph introduces the microphone preamp chain. "
@@ -124,142 +101,6 @@ class TestPrompterEngine(unittest.TestCase):
         new_idx, _ratio = tracker.update_text_preserving_position(edited, anchor=anchor)
         self.assertEqual(tracker.tokens[new_idx].normalized, "introduces")
         self.assertGreater(new_idx, intro_idx)
-
-    def test_whisper_worker_advances_when_live_and_gates_on_mute_or_talkback(self) -> None:
-        tracker = PrompterTracker(lookahead_words=6)
-        tracker.set_text("Testing one two three (ignore me) four five six", reset_cursor=True)
-        advanced = []
-        prompts_seen = []
-
-        def fake_transcribe(_audio: np.ndarray, prompt: str) -> str:
-            prompts_seen.append(prompt)
-            return "testing one two"
-
-        worker = WhisperSpeechWorker(
-            tracker=tracker,
-            on_advance=lambda idx, txt: advanced.append((idx, txt)),
-            transcribe_fn=fake_transcribe,
-        )
-        self.assertTrue(worker.start())
-        try:
-            loud = np.full(16000, 0.25, dtype=np.float32)
-            # Muted audio should be ignored
-            worker.push_audio(loud, 16000, is_muted=True)
-            time.sleep(0.25)
-            self.assertEqual(len(advanced), 0)
-
-            # Talkback active should also gate audio
-            worker.set_talkback_active(True)
-            worker.push_audio(loud, 16000, is_muted=False)
-            time.sleep(0.25)
-            self.assertEqual(len(advanced), 0)
-
-            # Unmuted & Talkback off -> should transcribe & advance
-            worker.set_talkback_active(False)
-            worker.push_audio(loud, 16000, is_muted=False)
-            deadline = time.time() + 2.5
-            while not advanced and time.time() < deadline:
-                time.sleep(0.05)
-            self.assertTrue(advanced, "Expected WhisperSpeechWorker to advance cursor")
-            self.assertEqual(advanced[-1][0], 3)
-            self.assertTrue(any("ignore" not in p for p in prompts_seen))
-        finally:
-            worker.stop()
-
-    def test_download_whisper_model_and_storage_bin_detection(self) -> None:
-        from app.prompter_engine import download_whisper_model, get_whisper_dir
-
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            storage_dir = base / "storage"
-            src_model = base / "fake-ggml-tiny.en.bin"
-            src_model.write_bytes(b"GGML" + (b"\x00" * 4096))
-
-            progress_events = []
-            ok, msg, saved_path = download_whisper_model(
-                model_name="tiny.en",
-                storage_dir=storage_dir,
-                on_progress=lambda pct, txt: progress_events.append((pct, txt)),
-                url_override=src_model.as_uri(),
-            )
-            self.assertTrue(ok, msg)
-            self.assertIsNotNone(saved_path)
-            self.assertTrue(saved_path.is_file())  # type: ignore[union-attr]
-            self.assertEqual(saved_path, get_whisper_dir(storage_dir) / "ggml-tiny.en.bin")
-            self.assertTrue(any(p == 100 for p, _ in progress_events))
-
-    def test_whisper_worker_passes_float32_normalizes_quiet_studio_mic_and_strips_blank_audio(self) -> None:
-        tracker = PrompterTracker(lookahead_words=8)
-        tracker.set_text("Welcome to Alpine Recording Station live broadcast", reset_cursor=True)
-        seen_dtypes = []
-        seen_peaks = []
-        advanced = []
-
-        def fake_transcribe(audio: np.ndarray, _prompt: str) -> str:
-            seen_dtypes.append(audio.dtype)
-            seen_peaks.append(float(np.max(np.abs(audio))))
-            return "[BLANK_AUDIO] welcome to alpine (music)"
-
-        worker = WhisperSpeechWorker(
-            tracker=tracker,
-            on_advance=lambda idx, txt: advanced.append((idx, txt)),
-            transcribe_fn=fake_transcribe,
-        )
-        self.assertTrue(worker.start())
-        try:
-            # 48 kHz quiet studio mic (~-34 dBFS peak, ~-44 dBFS RMS — below old 0.008 RMS gate)
-            t = np.arange(48000, dtype=np.float64) / 48000.0
-            quiet_speech = (0.02 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float64)
-            worker.push_audio(quiet_speech, 48000, is_muted=False)
-            deadline = time.time() + 2.5
-            while not advanced and time.time() < deadline:
-                time.sleep(0.05)
-            self.assertTrue(advanced, "Expected quiet studio mic audio to pass VAD and advance cursor")
-            self.assertEqual(advanced[-1][0], 3)
-            self.assertTrue(all(dt == np.float32 for dt in seen_dtypes))
-            self.assertTrue(any(p > 0.15 for p in seen_peaks), "Expected auto-gain normalization for STT copy")
-        finally:
-            worker.stop()
-
-    def test_whisper_cli_command_flags_and_consecutive_error_status(self) -> None:
-        tracker = PrompterTracker(lookahead_words=6)
-        tracker.set_text("Alpha bravo charlie delta echo foxtrot", reset_cursor=True)
-        statuses = []
-
-        def failing_transcribe(_audio: np.ndarray, _prompt: str) -> str:
-            raise RuntimeError("simulated cli failure")
-
-        worker = WhisperSpeechWorker(
-            tracker=tracker,
-            on_status=lambda code, msg: statuses.append((code, msg)),
-            model_name="tiny.en",
-            transcribe_fn=failing_transcribe,
-        )
-        worker._cli_binary = "/usr/bin/whisper-cli"
-        worker._cli_model_path = Path("/storage/.alpine-recorder/whisper/ggml-tiny.en.bin")
-        cmd_fast = worker._build_cli_command("/tmp/in.wav", "Alpha bravo", minimal=False)
-        self.assertIn("-bs", cmd_fast)
-        self.assertIn("-bo", cmd_fast)
-        self.assertIn("-nf", cmd_fast)
-        self.assertIn("-l", cmd_fast)
-        cmd_min = worker._build_cli_command("/tmp/in.wav", "Alpha bravo", minimal=True)
-        self.assertNotIn("-nf", cmd_min)
-
-        self.assertTrue(worker.start())
-        try:
-            loud = np.full(16000, 0.25, dtype=np.float32)
-            worker.push_audio(loud, 16000, is_muted=False)
-            time.sleep(0.35)
-            worker.push_audio(loud, 16000, is_muted=False)
-            deadline = time.time() + 2.5
-            while not any(c == "error" for c, _ in statuses) and time.time() < deadline:
-                time.sleep(0.05)
-            self.assertTrue(
-                any(c == "error" and "simulated cli failure" in m for c, m in statuses),
-                f"Expected error status after consecutive failures, got: {statuses}",
-            )
-        finally:
-            worker.stop()
 
     def test_audio_engine_live_dispatch_downmixes_right_channel_stereo_mic(self) -> None:
         engine = AudioEngine(simulate_if_empty=True)
@@ -572,13 +413,13 @@ class TestPrompterDialogAndSettingsUi(unittest.TestCase):
                 dlg.btn_speed_down,
                 dlg.btn_speed_up,
                 dlg.btn_top,
-                dlg.btn_ai_toggle,
                 dlg.btn_edit_local,
                 dlg.btn_cancel_edit,
                 dlg.close_btn,
             ):
                 self.assertIn("padding:", rib_btn.styleSheet())
                 self.assertGreaterEqual(rib_btn.minimumHeight(), 32)
+            self.assertFalse(hasattr(dlg, "btn_ai_toggle"))
 
             # Adjust font size and verify persistence
             orig_size = dlg._font_size
@@ -605,7 +446,7 @@ class TestPrompterDialogAndSettingsUi(unittest.TestCase):
         finally:
             dlg.close()
 
-    def test_settings_dialog_saves_prompter_ai_and_lookahead(self) -> None:
+    def test_settings_dialog_saves_prompter_display_and_scroll_settings(self) -> None:
         from app.samba_manager import SambaManager
         from app.ui.settings_dialog import SettingsDialog
 
@@ -615,14 +456,11 @@ class TestPrompterDialogAndSettingsUi(unittest.TestCase):
             samba_manager=SambaManager(),
         )
         try:
-            dlg.prompter_ai_combo.setCurrentIndex(1)
-            dlg.prompter_lookahead_spin.setValue(18)
+            self.assertFalse(hasattr(dlg, "prompter_ai_combo"))
             dlg.prompter_font_spin.setValue(44)
             dlg.prompter_scroll_mode_combo.setCurrentIndex(1)
             dlg.prompter_speed_spin.setValue(65.0)
             dlg._on_save_settings()
-            self.assertTrue(self.cfg.settings.prompter_ai_enabled)
-            self.assertEqual(self.cfg.settings.prompter_lookahead_words, 18)
             self.assertEqual(self.cfg.settings.prompter_font_size, 44)
             self.assertEqual(self.cfg.settings.prompter_scroll_mode, "autoscroll")
             self.assertEqual(self.cfg.settings.prompter_autoscroll_speed, 65.0)
@@ -779,13 +617,13 @@ class TestAdminWebSettingsAPI(unittest.TestCase):
             "options",
             "storage",
             "prompter_settings",
-            "whisper",
             "samba",
             "remote_producer",
             "ssl",
             "web_users",
         ):
             self.assertIn(key, payload)
+        self.assertNotIn("whisper", payload)
 
         # HTML page renders all 5 settings sub-tabs and injects admin role
         st_html, html = self._req_html("/", token=admin_tok)
@@ -854,14 +692,11 @@ class TestAdminWebSettingsAPI(unittest.TestCase):
         st, _ = self._req("POST", "/api/admin/settings/audio", {"bit_depth": 12}, token=tok)
         self.assertEqual(st, 400)
 
-        # 2. Prompter & Whisper AI settings
+        # 2. Prompter settings
         st, res = self._req(
             "POST",
             "/api/admin/settings/prompter",
             {
-                "prompter_ai_enabled": True,
-                "prompter_lookahead_words": 16,
-                "prompter_whisper_model": "base.en",
                 "prompter_font_size": 48,
                 "prompter_scroll_mode": "autoscroll",
                 "prompter_autoscroll_speed": 70,
@@ -869,17 +704,9 @@ class TestAdminWebSettingsAPI(unittest.TestCase):
             token=tok,
         )
         self.assertEqual(st, 200, res)
-        self.assertTrue(self.cfg.settings.prompter_ai_enabled)
-        self.assertEqual(self.cfg.settings.prompter_lookahead_words, 16)
-        self.assertEqual(self.cfg.settings.prompter_whisper_model, "base.en")
         self.assertEqual(self.cfg.settings.prompter_font_size, 48)
         self.assertEqual(self.cfg.settings.prompter_scroll_mode, "autoscroll")
         self.assertEqual(self.cfg.settings.prompter_autoscroll_speed, 70.0)
-
-        st, ws = self._req("GET", "/api/admin/whisper/status?model=base.en", token=tok)
-        self.assertEqual(st, 200)
-        self.assertTrue(ws["ok"])
-        self.assertEqual(ws["model"], "base.en")
 
         # 3. Samba Share user administration
         st, res = self._req(

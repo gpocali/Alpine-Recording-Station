@@ -413,7 +413,6 @@ class TestSessionCli(unittest.TestCase):
             "status",
             "session",
             "user",
-            "install-whisper",
             "doctor",
             "sayo-test",
             "fix-packages",

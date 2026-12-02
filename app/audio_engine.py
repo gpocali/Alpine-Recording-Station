@@ -1727,7 +1727,7 @@ class AudioEngine:
 
         if metered_block.ndim == 2:
             if metered_block.shape[1] >= 2:
-                # Downmix stereo to mono so mics on either L or R channel reach live listeners (e.g. Whisper AI)
+                # Downmix stereo to mono so mics on either L or R channel reach live listeners
                 mono = 0.5 * (metered_block[:, 0] + metered_block[:, 1])
             else:
                 mono = metered_block[:, 0]

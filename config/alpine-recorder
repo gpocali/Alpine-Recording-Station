@@ -298,33 +298,6 @@ run_doctor() {
         fi
     fi
 
-    # 5c. Check optional Prompter Whisper AI & Vulkan iGPU acceleration (if installed or enabled)
-    if command -v python3 >/dev/null 2>&1; then
-        whisper_doc_out="$(PYTHONPATH="${APP_DIR}" python3 -m app.prompter_engine doctor 2>/dev/null || true)"
-        if [ -n "${whisper_doc_out}" ]; then
-            whisper_level="$(printf "%s\n" "${whisper_doc_out}" | head -n 1 | sed 's/^LEVEL=//')"
-            whisper_body="$(printf "%s\n" "${whisper_doc_out}" | tail -n +2)"
-            case "${whisper_level}" in
-                skip)
-                    log_info "$(printf "%s\n" "${whisper_body}" | head -n 1)"
-                    ;;
-                ok)
-                    log_ok "Prompter Whisper AI verified:"
-                    printf "%s\n" "${whisper_body}" | sed 's/^/       /'
-                    ;;
-                warn)
-                    log_warn "Prompter Whisper AI detected with optimization/setup notices:"
-                    printf "%s\n" "${whisper_body}" | sed 's/^/       /'
-                    ;;
-                error)
-                    log_err "Prompter Whisper AI is enabled in settings but not ready:"
-                    printf "%s\n" "${whisper_body}" | sed 's/^/       /'
-                    issues=$((issues + 1))
-                    ;;
-            esac
-        fi
-    fi
-
     # 6. Check /storage directory, mount status, and persistent APK cache
     mkdir -p /storage 2>/dev/null || true
     if ! mountpoint -q /storage 2>/dev/null; then
@@ -561,10 +534,6 @@ case "$cmd" in
         PYTHON_BIN="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
         PYTHONPATH="${APP_DIR}" "${PYTHON_BIN}" -m app.web_auth "$@"
         ;;
-    install-whisper|whisper-install)
-        PYTHON_BIN="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
-        PYTHONPATH="${APP_DIR}" "${PYTHON_BIN}" -m app.prompter_engine install-whisper "$@"
-        ;;
     enable)
         if command -v rc-update >/dev/null 2>&1; then
             rc-update add alpine-recorder default
@@ -611,8 +580,6 @@ case "$cmd" in
         echo "                   (e.g. 'session [status|enable|disable|rotate|url|pin|key|qr] [--json]')"
         echo "  user             Manage local Web UI logins (add, passwd, remove, list)"
         echo "                   (e.g. 'user add <name>', 'user passwd <name>', 'user remove <name>', 'user list')"
-        echo "  install-whisper  Build optimized whisper-server/whisper-cli (Native SIMD + auto Vulkan iGPU) and download GGML model"
-        echo "                   (e.g. 'install-whisper --model tiny.en-q5_1 [--rebuild] [--no-vulkan]')"
         echo "  enable           Enable automatic post-boot startup via OpenRC"
         echo "  disable          Disable automatic post-boot startup (manual mode for troubleshooting)"
         echo "  logs             Show recent application and Xorg log output"

@@ -1,4 +1,4 @@
-"""Talent Teleprompter popup window with compact studio controls, rich text, manual/autoscroll, and Whisper AI tracking."""
+"""Talent Teleprompter popup window with compact studio controls, rich text, and direct/autoscroll modes."""
 
 from __future__ import annotations
 
@@ -34,7 +34,6 @@ from app.audio_engine import AudioEngine
 from app.config_manager import ConfigManager, sanitize_project_name
 from app.prompter_engine import (
     DEFAULT_AUTOSCROLL_SPEED,
-    DEFAULT_LOOKAHEAD_WORDS,
     DEFAULT_PROMPTER_FONT_SIZE,
     MAX_AUTOSCROLL_SPEED,
     MAX_PROMPTER_FONT_SIZE,
@@ -42,7 +41,6 @@ from app.prompter_engine import (
     MIN_PROMPTER_FONT_SIZE,
     PrompterTracker,
     ScriptAnchor,
-    WhisperSpeechWorker,
     sanitize_script_html,
 )
 from app.ui.styles import (
@@ -159,8 +157,6 @@ class _PrompterTextView(QTextEdit):
 class PrompterDialog(QDialog):
     """Full-featured talent Teleprompter popup window tied to the Studio Deck & Remote Producer."""
 
-    _ai_advance_signal = pyqtSignal(int, str)
-    _ai_status_signal = pyqtSignal(str, str)
     _external_script_signal = pyqtSignal(str, str)  # (project_name, html_content)
 
     def __init__(
@@ -220,10 +216,6 @@ class PrompterDialog(QDialog):
         )
         self._autoscroll_running: bool = False
         self._scroll_accum_px: float = 0.0
-        self._ai_enabled: bool = bool(getattr(s, "prompter_ai_enabled", False))
-        self._lookahead_words: int = int(
-            getattr(s, "prompter_lookahead_words", DEFAULT_LOOKAHEAD_WORDS) or DEFAULT_LOOKAHEAD_WORDS
-        )
         self._active_project: str = sanitize_project_name(s.project_name)
         self._current_html: str = ""
         self._is_editing_local: bool = False
@@ -232,18 +224,8 @@ class PrompterDialog(QDialog):
         self._cough_key_held: bool = False
         self._last_scroll_tick_mono: float = time.monotonic()
 
-        self.tracker = PrompterTracker(lookahead_words=self._lookahead_words)
-        self.whisper_worker = WhisperSpeechWorker(
-            tracker=self.tracker,
-            on_advance=self._emit_ai_advance,
-            on_status=self._emit_ai_status,
-            model_name=str(getattr(s, "prompter_whisper_model", "tiny.en") or "tiny.en"),
-            custom_binary=str(getattr(s, "prompter_whisper_binary", "") or ""),
-            storage_dir=self.config_manager.storage_dir,
-        )
+        self.tracker = PrompterTracker()
 
-        self._ai_advance_signal.connect(self._on_ai_advanced)
-        self._ai_status_signal.connect(self._on_ai_status_changed)
         self._external_script_signal.connect(self._apply_external_script_update)
 
         self._build_ui()
@@ -252,11 +234,6 @@ class PrompterDialog(QDialog):
         self._update_mode_controls()
 
         self.load_script_for_project(self._active_project, preserve_position=False)
-
-        # Connect live audio for Whisper AI
-        self.audio_engine.register_live_audio_listener(self.whisper_worker.push_audio)
-        if self._ai_enabled:
-            self._start_ai_worker()
 
         # 50ms UI sync timer (status badges, buttons, VU) + 33ms smooth autoscroll timer
         self._status_timer = QTimer(self)
@@ -370,7 +347,7 @@ class PrompterDialog(QDialog):
         self.script_view.word_clicked.connect(self._on_script_word_clicked)
         root.addWidget(self.script_view, stretch=1)
 
-        # 3. Slim Prompter Controls Ribbon (Text Size, Direct/Autoscroll, Speed, Whisper AI, Edit)
+        # 3. Slim Prompter Controls Ribbon (Text Size, Direct/Autoscroll, Speed, Edit)
         ribbon = QFrame()
         ribbon.setStyleSheet(
             "QFrame { background-color: #161B22; border: 1px solid #30363D; border-radius: 8px; }"
@@ -455,22 +432,6 @@ class PrompterDialog(QDialog):
         rib_layout.addWidget(self.btn_top)
 
         rib_layout.addStretch(1)
-
-        # Whisper AI Toggle & Status
-        self.btn_ai_toggle = QPushButton("◎ AI Follow: OFF")
-        self.btn_ai_toggle.setFixedHeight(rib_h)
-        self.btn_ai_toggle.setStyleSheet(text_btn_style)
-        self.btn_ai_toggle.setToolTip(
-            "Toggle Whisper AI speech-to-text auto-scroll (excludes (...), [...], {...} directions)"
-        )
-        self.btn_ai_toggle.clicked.connect(self._toggle_ai_follow)
-        rib_layout.addWidget(self.btn_ai_toggle)
-
-        self.lbl_ai_status = QLabel(f"LA: {self._lookahead_words}w")
-        self.lbl_ai_status.setStyleSheet(
-            "border: none; color: #8B949E; font-size: 11px; font-weight: 600;"
-        )
-        rib_layout.addWidget(self.lbl_ai_status)
 
         # Local Edit / Save
         self.btn_edit_local = QPushButton("✎ Edit")
@@ -602,7 +563,7 @@ class PrompterDialog(QDialog):
         self.lbl_font_size.setText(f"{self._font_size}pt")
 
     def _apply_script_decorations(self) -> None:
-        """Highlight non-spoken (...), [...], {...} cues in muted italic and mark active AI word."""
+        """Highlight non-spoken (...), [...], {...} cues in muted italic."""
         if self._is_editing_local:
             self.script_view.setExtraSelections([])
             return
@@ -610,7 +571,7 @@ class PrompterDialog(QDialog):
         selections = []
         doc = self.script_view.document()
 
-        # 1. Style non-spoken script instructions in muted cyan-grey italic
+        # Style non-spoken script instructions in muted cyan-grey italic
         cue_fmt = QTextCharFormat()
         cue_fmt.setForeground(QColor("#79C0FF"))
         cue_fmt.setFontItalic(True)
@@ -623,23 +584,6 @@ class PrompterDialog(QDialog):
             cur.setPosition(min(doc.characterCount() - 1, end), QTextCursor.MoveMode.KeepAnchor)
             sel.cursor = cur
             sel.format = cue_fmt
-            selections.append(sel)
-
-        # 2. Highlight current active spoken word when AI follow is active or cursor > 0
-        tok = self.tracker.get_current_token()
-        if tok is not None and (self._ai_enabled or tok.index > 0):
-            active_fmt = QTextCharFormat()
-            active_fmt.setBackground(QColor("#1F6FEB"))
-            active_fmt.setForeground(QColor("#FFFFFF"))
-            sel = QTextEdit.ExtraSelection()
-            cur = QTextCursor(doc)
-            cur.setPosition(max(0, tok.char_start))
-            cur.setPosition(
-                min(doc.characterCount() - 1, tok.char_end),
-                QTextCursor.MoveMode.KeepAnchor,
-            )
-            sel.cursor = cur
-            sel.format = active_fmt
             selections.append(sel)
 
         self.script_view.setExtraSelections(selections)
@@ -736,16 +680,8 @@ class PrompterDialog(QDialog):
             self.btn_autoscroll_play.setText("▶ Start Scroll")
             self.btn_autoscroll_play.setStyleSheet(self._ribbon_btn_style("default"))
 
-        # AI button styling
-        if self._ai_enabled:
-            self.btn_ai_toggle.setText("◎ AI Follow: ON")
-            self.btn_ai_toggle.setStyleSheet(self._ribbon_btn_style("green"))
-        else:
-            self.btn_ai_toggle.setText("○ AI Follow: OFF")
-            self.btn_ai_toggle.setStyleSheet(self._ribbon_btn_style("default"))
-
     def _sync_tracker_to_reading_guide(self) -> None:
-        """Keep AI lookahead anchored to the visible reading guide after manual scrolling."""
+        """Keep reading anchor synced to the visible reading guide after manual scrolling."""
         if self._is_editing_local or self.tracker.total_tokens <= 0:
             return
         vp = self.script_view.viewport()
@@ -755,15 +691,13 @@ class PrompterDialog(QDialog):
         guide_x = min(48, max(8, vp.width() // 8))
         cur = self.script_view.cursorForPosition(QPoint(guide_x, guide_y))
         self.tracker.set_cursor_by_char_offset(int(cur.position()))
-        self._apply_script_decorations()
 
     def scroll_direct_by(self, pixels: int) -> None:
         sb = self.script_view.verticalScrollBar()
         if sb is None:
             return
         sb.setValue(max(0, min(sb.maximum(), sb.value() + int(pixels))))
-        if self._ai_enabled:
-            self._sync_tracker_to_reading_guide()
+        self._sync_tracker_to_reading_guide()
 
     def scroll_to_top(self) -> None:
         self._autoscroll_running = False
@@ -811,92 +745,36 @@ class PrompterDialog(QDialog):
         self._scroll_to_token(idx, instant=False)
 
     # ------------------------------------------------------------------
-    # Whisper AI Voice Tracking
+    # Settings Reload
     # ------------------------------------------------------------------
     def reload_prompter_settings(self) -> None:
         s = self.config_manager.settings
-        self._lookahead_words = int(
-            getattr(s, "prompter_lookahead_words", DEFAULT_LOOKAHEAD_WORDS) or DEFAULT_LOOKAHEAD_WORDS
+        self._font_size = max(
+            MIN_PROMPTER_FONT_SIZE,
+            min(
+                MAX_PROMPTER_FONT_SIZE,
+                int(getattr(s, "prompter_font_size", DEFAULT_PROMPTER_FONT_SIZE) or DEFAULT_PROMPTER_FONT_SIZE),
+            ),
         )
-        self.tracker.lookahead_words = self._lookahead_words
-        new_model = str(getattr(s, "prompter_whisper_model", "tiny.en") or "tiny.en")
-        new_bin = str(getattr(s, "prompter_whisper_binary", "") or "")
-        worker_config_changed = (
-            new_model != self.whisper_worker.model_name
-            or new_bin != self.whisper_worker.custom_binary
+        new_mode = (
+            "autoscroll"
+            if str(getattr(s, "prompter_scroll_mode", "direct") or "direct").lower() == "autoscroll"
+            else "direct"
         )
-        self.whisper_worker.model_name = new_model
-        self.whisper_worker.custom_binary = new_bin
-        want_ai = bool(getattr(s, "prompter_ai_enabled", False))
-        if want_ai:
-            needs_restart = (
-                want_ai != self._ai_enabled
-                or worker_config_changed
-                or not self.whisper_worker.is_running
-            )
-            self._ai_enabled = True
-            if needs_restart:
-                if self.whisper_worker.is_running:
-                    self.whisper_worker.stop()
-                self._start_ai_worker()
-        else:
-            if self._ai_enabled or self.whisper_worker.is_running:
-                self._ai_enabled = False
-                self.whisper_worker.stop()
-        code, msg = self.whisper_worker.status
-        self._on_ai_status_changed(code, msg)
+        if new_mode != self._scroll_mode:
+            self._scroll_mode = new_mode
+            if self._scroll_mode != "autoscroll":
+                self._autoscroll_running = False
+        self._autoscroll_speed = max(
+            MIN_AUTOSCROLL_SPEED,
+            min(
+                MAX_AUTOSCROLL_SPEED,
+                float(getattr(s, "prompter_autoscroll_speed", DEFAULT_AUTOSCROLL_SPEED) or DEFAULT_AUTOSCROLL_SPEED),
+            ),
+        )
+        self._apply_font_size()
         self._apply_script_decorations()
         self._update_mode_controls()
-
-    def _start_ai_worker(self) -> None:
-        ok = self.whisper_worker.start()
-        if not ok:
-            code, msg = self.whisper_worker.status
-            self._on_ai_status_changed(code, msg)
-
-    def _toggle_ai_follow(self) -> None:
-        self._ai_enabled = not self._ai_enabled
-        self.config_manager.settings.prompter_ai_enabled = self._ai_enabled
-        self.config_manager.save(commit_lbu=False)
-        if self._ai_enabled:
-            self._start_ai_worker()
-        else:
-            self.whisper_worker.stop()
-        self._apply_script_decorations()
-        self._update_mode_controls()
-
-    def _emit_ai_advance(self, new_idx: int, transcript: str) -> None:
-        self._ai_advance_signal.emit(int(new_idx), str(transcript or ""))
-
-    def _emit_ai_status(self, code: str, message: str) -> None:
-        self._ai_status_signal.emit(str(code or ""), str(message or ""))
-
-    def _on_ai_advanced(self, new_idx: int, _transcript: str) -> None:
-        if self._is_editing_local:
-            return
-        self._apply_script_decorations()
-        self._scroll_to_token(new_idx, instant=False)
-
-    def _on_ai_status_changed(self, code: str, message: str) -> None:
-        short = f"LA: {self._lookahead_words}w"
-        if code == "listening":
-            self.lbl_ai_status.setText(f"● AI Ready ({short})")
-            self.lbl_ai_status.setStyleSheet("border: none; color: #7EE787; font-size: 11px; font-weight: 700;")
-        elif code == "error":
-            self.lbl_ai_status.setText(f"⚠ AI Error ({short})")
-            self.lbl_ai_status.setToolTip(message)
-            self.lbl_ai_status.setStyleSheet("border: none; color: #FFA198; font-size: 11px; font-weight: 700;")
-        elif code == "unavailable":
-            self.lbl_ai_status.setText(f"⚠ AI Unavailable ({short})")
-            self.lbl_ai_status.setToolTip(message)
-            self.lbl_ai_status.setStyleSheet("border: none; color: #F2CC60; font-size: 11px; font-weight: 700;")
-        elif code == "loading":
-            self.lbl_ai_status.setText(f"◌ Loading AI ({short})")
-            self.lbl_ai_status.setStyleSheet("border: none; color: #79C0FF; font-size: 11px; font-weight: 600;")
-        else:
-            self.lbl_ai_status.setText(short)
-            self.lbl_ai_status.setToolTip("Whisper AI Lookahead Window (excludes (...), [...], {...})")
-            self.lbl_ai_status.setStyleSheet("border: none; color: #8B949E; font-size: 11px; font-weight: 600;")
 
     # ------------------------------------------------------------------
     # Local Rich-Text Edit Without Losing Position
@@ -971,8 +849,6 @@ class PrompterDialog(QDialog):
         tb_active = bool(self.audio_engine.talkback_active)
         mic_live = bool(self.audio_engine.is_talent_mic_live_to_producer)
         is_muted = not mic_live
-
-        self.whisper_worker.set_talkback_active(tb_active)
 
         # Elapsed timer
         elapsed = max(0.0, float(self.audio_engine.elapsed_seconds))
@@ -1162,6 +1038,4 @@ class PrompterDialog(QDialog):
         self._autoscroll_running = False
         self._status_timer.stop()
         self._scroll_timer.stop()
-        self.audio_engine.unregister_live_audio_listener(self.whisper_worker.push_audio)
-        self.whisper_worker.stop()
         super().closeEvent(event)

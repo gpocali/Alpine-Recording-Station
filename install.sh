@@ -18,9 +18,6 @@ FORCE_CONFIG=0
 OSK_MODE=""
 REMOTE_PRODUCER_MODE=""
 ENABLE_SERVICE=1
-INSTALL_WHISPER=0
-WHISPER_MODEL="tiny.en-q5_1"
-WHISPER_EXTRA_ARGS=""
 
 for arg in "$@"; do
     case "$arg" in
@@ -45,22 +42,8 @@ for arg in "$@"; do
         --disable-service|--no-autostart)
             ENABLE_SERVICE=0
             ;;
-        --install-whisper)
-            INSTALL_WHISPER=1
-            ;;
-        --whisper-model=*)
-            INSTALL_WHISPER=1
-            WHISPER_MODEL="${arg#--whisper-model=}"
-            ;;
-        --whisper-rebuild)
-            INSTALL_WHISPER=1
-            WHISPER_EXTRA_ARGS="${WHISPER_EXTRA_ARGS} --rebuild"
-            ;;
-        --whisper-no-vulkan)
-            WHISPER_EXTRA_ARGS="${WHISPER_EXTRA_ARGS} --no-vulkan"
-            ;;
         --help|-h)
-            echo "Usage: $0 [--force-config] [--enable-osk | --disable-osk] [--enable-remote-producer | --disable-remote-producer] [--enable-service | --disable-service] [--install-whisper] [--whisper-model=tiny.en-q5_1] [--whisper-rebuild] [--whisper-no-vulkan]"
+            echo "Usage: $0 [--force-config] [--enable-osk | --disable-osk] [--enable-remote-producer | --disable-remote-producer] [--enable-service | --disable-service]"
             echo "  --force-config              Overwrite existing smb.conf, xinitrc, and openbox configs."
             echo "  --enable-osk                Enable the touch On-Screen Keyboard in saved settings."
             echo "  --disable-osk               Disable the touch On-Screen Keyboard in saved settings."
@@ -68,10 +51,6 @@ for arg in "$@"; do
             echo "  --disable-remote-producer   Disable the Remote Producer (Guided VO) HTTPS server by default."
             echo "  --enable-service            Enable post-boot OpenRC kiosk service on VT7 (default)."
             echo "  --disable-service           Do not auto-start kiosk at boot; start manually via 'alpine-recorder'."
-            echo "  --install-whisper           Build optimized whisper-server/whisper-cli (Native SIMD + auto Vulkan iGPU) and download GGML model."
-            echo "  --whisper-model=<name>      Select Whisper model (tiny.en-q5_1, tiny.en-q8_0, tiny.en, base.en-q5_1, base.en, small.en-q5_1)."
-            echo "  --whisper-rebuild           Force rebuilding whisper-server & whisper-cli with latest optimizations."
-            echo "  --whisper-no-vulkan         Build CPU-only Native SIMD without Vulkan iGPU offload."
             exit 0
             ;;
     esac
@@ -366,15 +345,6 @@ cm.settings.remote_producer_enabled = ('${REMOTE_PRODUCER_MODE}' == 'true')
 cm.save()
 " 2>/dev/null || true
         log_ok "Remote Producer HTTPS server default updated to: ${REMOTE_PRODUCER_MODE}"
-    fi
-    if [ "${INSTALL_WHISPER}" -eq 1 ]; then
-        log_info "Installing Whisper AI (whisper-server/whisper-cli + ${WHISPER_MODEL} GGML model) into ${STORAGE_DIR}/.alpine-recorder/whisper/..."
-        # shellcheck disable=SC2086
-        if PYTHONPATH="${APP_DEST}" python3 -m app.prompter_engine install-whisper --model "${WHISPER_MODEL}" --storage-dir "${STORAGE_DIR}" ${WHISPER_EXTRA_ARGS}; then
-            log_ok "Whisper AI (${WHISPER_MODEL}) installed on persistent /storage."
-        else
-            log_warn "Whisper AI installation did not complete cleanly; you can retry anytime via 'alpine-recorder install-whisper' or Settings [F2] -> Prompter & Whisper AI."
-        fi
     fi
 fi
 

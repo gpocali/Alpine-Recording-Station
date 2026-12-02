@@ -1053,7 +1053,7 @@ class MainWindow(QMainWindow):
 
         self.prompter_btn = QPushButton("¶ Prompter")
         self.prompter_btn.setToolTip(
-            "Open Talent Script Prompter popup window with live rich text, compact controls, and Whisper AI tracking [Hotkey: F7]"
+            "Open Talent Script Prompter popup window with live rich text, compact controls, and Direct/Autoscroll modes [Hotkey: F7]"
         )
         self.prompter_btn.clicked.connect(self._open_prompter_dialog)
         top_layout.addWidget(self.prompter_btn)

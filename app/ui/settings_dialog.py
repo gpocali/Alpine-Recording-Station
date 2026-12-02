@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import threading
 from typing import Dict, List, Optional
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,7 +17,6 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QSpinBox,
     QTabWidget,
@@ -39,18 +37,11 @@ from app.config_manager import (
 from app.network_info import get_primary_ip_display
 from app.prompter_engine import (
     DEFAULT_AUTOSCROLL_SPEED,
-    DEFAULT_LOOKAHEAD_WORDS,
     DEFAULT_PROMPTER_FONT_SIZE,
     MAX_AUTOSCROLL_SPEED,
-    MAX_LOOKAHEAD_WORDS,
     MAX_PROMPTER_FONT_SIZE,
     MIN_AUTOSCROLL_SPEED,
-    MIN_LOOKAHEAD_WORDS,
     MIN_PROMPTER_FONT_SIZE,
-    WHISPER_MODEL_OPTIONS,
-    detect_vulkan_gpu,
-    detect_whisper_backend,
-    install_whisper_all,
 )
 from app.samba_manager import SambaManager
 from app.ui.on_screen_keyboard import OnScreenKeyboardController
@@ -62,10 +53,7 @@ from app.ui.styles import (
 
 
 class SettingsDialog(QDialog):
-    """Modal settings pane for Audio Hardware, Recording Mode, and Samba User Administration."""
-
-    _whisper_install_progress = pyqtSignal(int, str)
-    _whisper_install_finished = pyqtSignal(bool, str)
+    """Modal settings pane for Audio Hardware, Recording Mode, Prompter, and Samba User Administration."""
 
     def __init__(
         self,
@@ -98,10 +86,6 @@ class SettingsDialog(QDialog):
         self._device_map: Dict[str, AudioDeviceCapabilities] = {}
         self._initializing = True
         self.exit_to_console_requested = False
-        self._whisper_cancel_event = threading.Event()
-        self._whisper_installing = False
-        self._whisper_install_progress.connect(self._on_whisper_install_progress)
-        self._whisper_install_finished.connect(self._on_whisper_install_finished)
 
         self.osk_controller = OnScreenKeyboardController(
             is_enabled=self._is_osk_enabled,
@@ -133,10 +117,10 @@ class SettingsDialog(QDialog):
         self._build_audio_tab(self.audio_tab)
         self.tabs.addTab(self.audio_tab, "Audio && Recording Settings")
 
-        # Tab 2: Prompter & Whisper AI Settings
+        # Tab 2: Prompter Settings
         self.prompter_tab = QWidget()
         self._build_prompter_tab(self.prompter_tab)
-        self.tabs.addTab(self.prompter_tab, "Prompter && Whisper AI")
+        self.tabs.addTab(self.prompter_tab, "Prompter Settings")
 
         # Tab 3: Samba Share Access
         self.samba_tab = QWidget()
@@ -391,9 +375,9 @@ class SettingsDialog(QDialog):
         layout.setSpacing(12)
 
         intro = QLabel(
-            "Configure the Talent Teleprompter display, manual/autoscroll behavior, and optional "
-            "Whisper AI speech-to-text voice tracking. Non-spoken script directions enclosed in "
-            "(parentheses), [brackets], or {curly brackets} are automatically excluded from AI lookahead."
+            "Configure the Talent Teleprompter display, text size, and Direct / Autoscroll behavior. "
+            "Script directions enclosed in (parentheses), [brackets], or {curly brackets} are styled "
+            "as non-spoken cues."
         )
         intro.setWordWrap(True)
         intro.setStyleSheet("color: #8B949E;")
@@ -404,43 +388,6 @@ class SettingsDialog(QDialog):
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         s = self.config_manager.settings
-
-        self.prompter_ai_combo = QComboBox()
-        self.prompter_ai_combo.addItem("Disabled (Manual / Autoscroll Only)", False)
-        self.prompter_ai_combo.addItem("Enabled (Whisper AI Voice-Tracking Auto-Scroll)", True)
-        self.prompter_ai_combo.setCurrentIndex(1 if bool(getattr(s, "prompter_ai_enabled", False)) else 0)
-        self.prompter_ai_combo.setToolTip(
-            "Enable or disable local Whisper AI speech-to-text tracking in the Prompter window"
-        )
-        form.addRow("Whisper AI Voice Tracking:", self.prompter_ai_combo)
-
-        self.prompter_lookahead_spin = QSpinBox()
-        self.prompter_lookahead_spin.setRange(MIN_LOOKAHEAD_WORDS, MAX_LOOKAHEAD_WORDS)
-        self.prompter_lookahead_spin.setValue(
-            max(
-                MIN_LOOKAHEAD_WORDS,
-                min(
-                    MAX_LOOKAHEAD_WORDS,
-                    int(getattr(s, "prompter_lookahead_words", DEFAULT_LOOKAHEAD_WORDS) or DEFAULT_LOOKAHEAD_WORDS),
-                ),
-            )
-        )
-        self.prompter_lookahead_spin.setSuffix(" spoken words")
-        self.prompter_lookahead_spin.setToolTip(
-            "Number of upcoming spoken words sent to Whisper AI lookahead "
-            "(text inside (...), [...], and {...} is automatically excluded)."
-        )
-        form.addRow("AI Lookahead Window:", self.prompter_lookahead_spin)
-
-        self.prompter_model_combo = QComboBox()
-        for model_key, model_label in WHISPER_MODEL_OPTIONS:
-            self.prompter_model_combo.addItem(model_label, model_key)
-        saved_model = str(getattr(s, "prompter_whisper_model", "tiny.en") or "tiny.en")
-        m_idx = self.prompter_model_combo.findData(saved_model)
-        if m_idx >= 0:
-            self.prompter_model_combo.setCurrentIndex(m_idx)
-        self.prompter_model_combo.currentIndexChanged.connect(self._refresh_whisper_status)
-        form.addRow("Whisper AI Model:", self.prompter_model_combo)
 
         self.prompter_font_spin = QSpinBox()
         self.prompter_font_spin.setRange(MIN_PROMPTER_FONT_SIZE, MAX_PROMPTER_FONT_SIZE)
@@ -465,7 +412,7 @@ class SettingsDialog(QDialog):
         )
         saved_mode = str(getattr(s, "prompter_scroll_mode", "direct") or "direct").lower()
         self.prompter_scroll_mode_combo.setCurrentIndex(1 if saved_mode == "autoscroll" else 0)
-        form.addRow("Default Manual Scroll Mode:", self.prompter_scroll_mode_combo)
+        form.addRow("Default Scroll Mode:", self.prompter_scroll_mode_combo)
 
         self.prompter_speed_spin = QDoubleSpinBox()
         self.prompter_speed_spin.setRange(MIN_AUTOSCROLL_SPEED, MAX_AUTOSCROLL_SPEED)
@@ -484,132 +431,7 @@ class SettingsDialog(QDialog):
         form.addRow("Default Autoscroll Speed:", self.prompter_speed_spin)
 
         layout.addLayout(form)
-
-        self.whisper_status_label = QLabel()
-        self.whisper_status_label.setWordWrap(True)
-        layout.addWidget(self.whisper_status_label)
-
-        install_row = QHBoxLayout()
-        install_row.setSpacing(10)
-
-        self.btn_install_whisper = QPushButton("↓ Install / Download Whisper AI && Model")
-        self.btn_install_whisper.setMinimumHeight(36)
-        self.btn_install_whisper.setStyleSheet(
-            "background-color: #238636; color: #FFFFFF; font-weight: bold;"
-        )
-        self.btn_install_whisper.setToolTip(
-            "Download the selected Whisper GGML model and build optimized whisper-server & whisper-cli "
-            "(Native SIMD + auto Vulkan iGPU) onto persistent /storage/.alpine-recorder/whisper/"
-        )
-        self.btn_install_whisper.clicked.connect(self._on_install_whisper_clicked)
-        install_row.addWidget(self.btn_install_whisper)
-
-        self.btn_cancel_whisper = QPushButton("Cancel")
-        self.btn_cancel_whisper.setMinimumHeight(36)
-        self.btn_cancel_whisper.setVisible(False)
-        self.btn_cancel_whisper.clicked.connect(self._on_cancel_whisper_install)
-        install_row.addWidget(self.btn_cancel_whisper)
-
-        install_row.addStretch(1)
-        layout.addLayout(install_row)
-
-        self.whisper_progress_bar = QProgressBar()
-        self.whisper_progress_bar.setRange(0, 100)
-        self.whisper_progress_bar.setValue(0)
-        self.whisper_progress_bar.setVisible(False)
-        layout.addWidget(self.whisper_progress_bar)
-
-        self._refresh_whisper_status()
         layout.addStretch(1)
-
-    def _refresh_whisper_status(self) -> None:
-        if not hasattr(self, "whisper_status_label"):
-            return
-        selected_model = str(self.prompter_model_combo.currentData() or "tiny.en-q5_1")
-        backend_info = detect_whisper_backend(
-            model_name=selected_model,
-            custom_binary=str(getattr(self.config_manager.settings, "prompter_whisper_binary", "") or ""),
-            storage_dir=self.config_manager.storage_dir,
-        )
-        vk_info = detect_vulkan_gpu()
-        status_lines = [f"Whisper Backend Status: {backend_info.get('detail', 'Unknown')}"]
-        if vk_info.get("has_render_node"):
-            status_lines.append(f"iGPU Acceleration: {vk_info.get('detail', '')}")
-        self.whisper_status_label.setText("\n".join(status_lines))
-        if backend_info.get("available"):
-            self.whisper_status_label.setStyleSheet(
-                "background-color: #0F2D1E; color: #7EE787; padding: 10px; "
-                "border-radius: 6px; border: 1px solid #2EA043; font-weight: 600;"
-            )
-            if not self._whisper_installing:
-                if backend_info.get("backend") == "whisper-cli":
-                    self.btn_install_whisper.setText("⚡ Upgrade to Persistent whisper-server")
-                else:
-                    self.btn_install_whisper.setText("✓ Whisper Ready (Re-verify / Download Model)")
-        else:
-            self.whisper_status_label.setStyleSheet(
-                "background-color: #19150B; color: #F2CC60; padding: 10px; "
-                "border-radius: 6px; border: 1px solid #D29922;"
-            )
-            if not self._whisper_installing:
-                self.btn_install_whisper.setText("↓ Install / Download Whisper AI && Model")
-
-    def _on_install_whisper_clicked(self) -> None:
-        if self._whisper_installing:
-            return
-        selected_model = str(self.prompter_model_combo.currentData() or "tiny.en")
-        custom_bin = str(getattr(self.config_manager.settings, "prompter_whisper_binary", "") or "")
-        storage_dir = self.config_manager.storage_dir
-
-        self._whisper_installing = True
-        self._whisper_cancel_event.clear()
-        self.btn_install_whisper.setEnabled(False)
-        self.btn_install_whisper.setText("Installing Whisper AI...")
-        self.btn_cancel_whisper.setVisible(True)
-        self.whisper_progress_bar.setValue(0)
-        self.whisper_progress_bar.setVisible(True)
-        self.whisper_status_label.setText(f"Starting Whisper AI installation ({selected_model})...")
-        self.whisper_status_label.setStyleSheet(
-            "background-color: #0E1B2B; color: #79C0FF; padding: 10px; "
-            "border-radius: 6px; border: 1px solid #388BFD; font-weight: 600;"
-        )
-
-        def _worker() -> None:
-            ok, msg = install_whisper_all(
-                model_name=selected_model,
-                storage_dir=storage_dir,
-                custom_binary=custom_bin,
-                on_progress=lambda pct, txt: self._whisper_install_progress.emit(int(pct), str(txt)),
-                cancel_event=self._whisper_cancel_event,
-            )
-            self._whisper_install_finished.emit(bool(ok), str(msg))
-
-        threading.Thread(target=_worker, daemon=True, name="WhisperInstallerUI").start()
-
-    def _on_cancel_whisper_install(self) -> None:
-        self._whisper_cancel_event.set()
-        self.whisper_status_label.setText("Cancelling Whisper installation...")
-
-    def _on_whisper_install_progress(self, pct: int, text: str) -> None:
-        self.whisper_progress_bar.setValue(max(0, min(100, int(pct))))
-        self.whisper_status_label.setText(text)
-
-    def _on_whisper_install_finished(self, ok: bool, msg: str) -> None:
-        self._whisper_installing = False
-        self.btn_install_whisper.setEnabled(True)
-        self.btn_cancel_whisper.setVisible(False)
-        self.whisper_progress_bar.setVisible(False)
-        self._refresh_whisper_status()
-        if not ok:
-            self.whisper_status_label.setText(f"Whisper Install Notice: {msg}")
-            self.whisper_status_label.setStyleSheet(
-                "background-color: #240D11; color: #FFA198; padding: 10px; "
-                "border-radius: 6px; border: 1px solid #F85149;"
-            )
-
-    def closeEvent(self, event) -> None:  # type: ignore[override]
-        self._whisper_cancel_event.set()
-        super().closeEvent(event)
 
     def _build_samba_tab(self, container: QWidget) -> None:
         layout = QVBoxLayout(container)
@@ -1097,9 +919,6 @@ class SettingsDialog(QDialog):
         s.clock_date_format = str(
             self.clock_date_format_combo.currentData() or "YYYY-MM-DD"
         )
-        s.prompter_ai_enabled = bool(self.prompter_ai_combo.currentData())
-        s.prompter_lookahead_words = int(self.prompter_lookahead_spin.value())
-        s.prompter_whisper_model = str(self.prompter_model_combo.currentData() or "tiny.en")
         s.prompter_font_size = int(self.prompter_font_spin.value())
         s.prompter_scroll_mode = str(self.prompter_scroll_mode_combo.currentData() or "direct")
         s.prompter_autoscroll_speed = float(self.prompter_speed_spin.value())

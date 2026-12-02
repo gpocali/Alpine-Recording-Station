@@ -262,12 +262,8 @@ class RecorderSettings:
     remote_producer_ban_duration_sec: int = 900
     remote_producer_trusted_proxies: str = "127.0.0.1,::1"
     prompter_font_size: int = 36
-    prompter_ai_enabled: bool = False
-    prompter_lookahead_words: int = 12
     prompter_autoscroll_speed: float = 45.0
     prompter_scroll_mode: str = "direct"  # 'direct' or 'autoscroll'
-    prompter_whisper_model: str = "tiny.en"
-    prompter_whisper_binary: str = ""
     ssl_cert_path: str = ""
     ssl_key_path: str = ""
     storage_dir: str = DEFAULT_STORAGE_DIR

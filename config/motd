@@ -7,7 +7,6 @@ Storage & Paths:
   Samba Share:      \\<IP>\storage  (config: /etc/samba/smb.conf)
   App & Config:     /opt/alpine-recorder  |  /etc/alpine-recorder/
   SSL Cert Drop-in: /storage/ssl/ (server.crt + server.key)
-  Whisper Models:   /storage/.alpine-recorder/whisper/
 
 Services & Logs:
   Kiosk Service:    alpine-recorder  (OpenRC on VT7 / Ctrl+Alt+F7; console tty1)
@@ -24,7 +23,6 @@ Available Commands (alpine-recorder <command>):
   session [cmd]     Remote Producer session ID, PIN, URL & terminal QR
                     (status|enable|disable|rotate|unban; --url|--pin|--key|--json)
   user [cmd]        Manage local Web UI logins (add|passwd|remove|list)
-  install-whisper   Build whisper-cli & download GGML model (--model tiny.en)
   logs              View recent application and Xorg log output
   doctor            Run X11, PyQt6, ALSA, SayoDevice & /storage diagnostics
   sayo-test         Probe SayoDevice 1x4P (VID 0x8089) & cycle button LEDs
