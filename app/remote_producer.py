@@ -40,6 +40,7 @@ import urllib.parse
 import zlib
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -98,6 +99,184 @@ _SAFE_INLINE_AUDIO_MIMES: Dict[str, str] = {
     ".opus": "audio/opus",
     ".webm": "audio/webm",
 }
+
+FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Alpine Recording Station">
+  <defs>
+    <linearGradient id="ars-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1C232D"/>
+      <stop offset="100%" stop-color="#0D1014"/>
+    </linearGradient>
+    <radialGradient id="ars-rec" cx="40%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#FF7B72"/>
+      <stop offset="100%" stop-color="#DA3633"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#ars-bg)" stroke="#30363D" stroke-width="2"/>
+  <polygon points="33,52 44,34 55,52" fill="#1F6FEB"/>
+  <polygon points="9,52 27,20 27,52" fill="#58A6FF"/>
+  <polygon points="27,20 45,52 27,52" fill="#388BFD"/>
+  <polygon points="27,20 20.8,31 24.5,29 27,32 29.5,29 33.2,31" fill="#F0F6FC"/>
+  <circle cx="46" cy="18" r="10" fill="#DA3633" fill-opacity="0.28"/>
+  <circle cx="46" cy="18" r="8.5" fill="none" stroke="#F85149" stroke-opacity="0.65" stroke-width="1.5"/>
+  <circle cx="46" cy="18" r="5.5" fill="url(#ars-rec)"/>
+</svg>
+"""
+FAVICON_SVG_BYTES = FAVICON_SVG.encode("utf-8")
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def _encode_rgba_png(rgba: np.ndarray) -> bytes:
+    height, width, channels = rgba.shape
+    if channels != 4 or rgba.dtype != np.uint8:
+        raise ValueError("Expected (H, W, 4) uint8 RGBA array")
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    filter_col = np.zeros((height, 1), dtype=np.uint8)
+    raw_rows = np.concatenate((filter_col, rgba.reshape(height, width * 4)), axis=1).tobytes()
+    idat = zlib.compress(raw_rows, level=9)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _polygon_mask(
+    xx: np.ndarray, yy: np.ndarray, vertices: List[Tuple[float, float]]
+) -> np.ndarray:
+    inside = np.zeros(xx.shape, dtype=bool)
+    count = len(vertices)
+    for i in range(count):
+        x1, y1 = vertices[i]
+        x2, y2 = vertices[(i + 1) % count]
+        cond_y = (y1 > yy) != (y2 > yy)
+        if not np.any(cond_y):
+            continue
+        x_intersect = x1 + (yy[cond_y] - y1) * (x2 - x1) / (y2 - y1)
+        inside[cond_y] ^= xx[cond_y] < x_intersect
+    return inside
+
+
+def _composite_premul(
+    canvas: np.ndarray,
+    mask: np.ndarray,
+    rgb: Any,
+    alpha: float,
+) -> None:
+    if not np.any(mask):
+        return
+    a = float(alpha)
+    inv_a = 1.0 - a
+    if isinstance(rgb, np.ndarray) and rgb.ndim == 3:
+        src_rgb = rgb[mask]
+    else:
+        src_rgb = np.asarray(rgb, dtype=np.float32)
+    dst = canvas[mask]
+    dst[:, :3] = src_rgb * a + dst[:, :3] * inv_a
+    dst[:, 3] = a + dst[:, 3] * inv_a
+    canvas[mask] = dst
+
+
+@lru_cache(maxsize=4)
+def _build_favicon_png(size: int, full_bleed: bool = False) -> bytes:
+    """Render the Alpine Recording Station favicon to a supersampled RGBA PNG."""
+    ss = 4 if size <= 64 else 2
+    n = size * ss
+    coords = (np.arange(n, dtype=np.float32) + 0.5) * (64.0 / float(n))
+    xx, yy = np.meshgrid(coords, coords)
+    canvas = np.zeros((n, n, 4), dtype=np.float32)
+
+    # Vertical studio dark background gradient (#1C232D -> #0D1014)
+    t_bg = np.clip((yy - 2.0) / 60.0, 0.0, 1.0)[..., None]
+    bg_top = np.array([0x1C, 0x23, 0x2D], dtype=np.float32)
+    bg_bot = np.array([0x0D, 0x10, 0x14], dtype=np.float32)
+    bg_rgb = bg_top * (1.0 - t_bg) + bg_bot * t_bg
+
+    if full_bleed:
+        canvas[:, :, :3] = bg_rgb
+        canvas[:, :, 3] = 1.0
+    else:
+        dx = np.maximum(np.abs(xx - 32.0) - 16.0, 0.0)
+        dy = np.maximum(np.abs(yy - 32.0) - 16.0, 0.0)
+        dist = np.hypot(dx, dy) - 14.0
+        _composite_premul(canvas, dist <= 0.0, bg_rgb, 1.0)
+        _composite_premul(canvas, np.abs(dist) <= 1.0, (0x30, 0x36, 0x3D), 1.0)
+
+    # Secondary peak (#1F6FEB)
+    _composite_premul(
+        canvas,
+        _polygon_mask(xx, yy, [(33.0, 52.0), (44.0, 34.0), (55.0, 52.0)]),
+        (0x1F, 0x6F, 0xEB),
+        1.0,
+    )
+    # Primary peak lit left face (#58A6FF) and shaded right face (#388BFD)
+    _composite_premul(
+        canvas,
+        _polygon_mask(xx, yy, [(9.0, 52.0), (27.0, 20.0), (27.0, 52.0)]),
+        (0x58, 0xA6, 0xFF),
+        1.0,
+    )
+    _composite_premul(
+        canvas,
+        _polygon_mask(xx, yy, [(27.0, 20.0), (45.0, 52.0), (27.0, 52.0)]),
+        (0x38, 0x8B, 0xFD),
+        1.0,
+    )
+    # Snow cap (#F0F6FC)
+    _composite_premul(
+        canvas,
+        _polygon_mask(
+            xx,
+            yy,
+            [
+                (27.0, 20.0),
+                (20.8, 31.0),
+                (24.5, 29.0),
+                (27.0, 32.0),
+                (29.5, 29.0),
+                (33.2, 31.0),
+            ],
+        ),
+        (0xF0, 0xF6, 0xFC),
+        1.0,
+    )
+
+    # Crimson Studio Record beacon halo, ring, and radial core
+    r_rec = np.hypot(xx - 46.0, yy - 18.0)
+    _composite_premul(canvas, r_rec <= 10.0, (0xDA, 0x36, 0x33), 0.28)
+    _composite_premul(canvas, np.abs(r_rec - 8.5) <= 0.75, (0xF8, 0x51, 0x49), 0.65)
+    t_rec = np.clip(np.hypot(xx - 44.9, yy - 16.35) / 7.15, 0.0, 1.0)[..., None]
+    rec_hi = np.array([0xFF, 0x7B, 0x72], dtype=np.float32)
+    rec_lo = np.array([0xDA, 0x36, 0x33], dtype=np.float32)
+    rec_rgb = rec_hi * (1.0 - t_rec) + rec_lo * t_rec
+    _composite_premul(canvas, r_rec <= 5.5, rec_rgb, 1.0)
+
+    # Downsample premultiplied canvas and convert to straight RGBA uint8
+    down = canvas.reshape(size, ss, size, ss, 4).mean(axis=(1, 3))
+    alpha_ch = down[:, :, 3:4]
+    rgb_out = np.zeros_like(down[:, :, :3])
+    np.divide(down[:, :, :3], alpha_ch, out=rgb_out, where=alpha_ch > 1e-6)
+    rgba_f = np.concatenate((rgb_out, alpha_ch * 255.0), axis=2)
+    rgba = np.clip(np.rint(rgba_f), 0.0, 255.0).astype(np.uint8)
+    return _encode_rgba_png(rgba)
+
+
+@lru_cache(maxsize=1)
+def _build_favicon_ico() -> bytes:
+    """Build a multi-resolution ICO embedding 16x16 and 32x32 RGBA PNG icons."""
+    sizes = (16, 32)
+    pngs = [_build_favicon_png(sz, full_bleed=False) for sz in sizes]
+    header = struct.pack("<HHH", 0, 1, len(sizes))
+    offset = 6 + 16 * len(sizes)
+    entries = []
+    for sz, png_data in zip(sizes, pngs):
+        entries.append(struct.pack("<BBBBHHII", sz, sz, 0, 0, 1, 32, len(png_data), offset))
+        offset += len(png_data)
+    return header + b"".join(entries) + b"".join(pngs)
 
 _ZIP_UINT32_MAX = 0xFFFFFFFF
 _ZIP_UINT16_MAX = 0xFFFF
@@ -1866,6 +2045,7 @@ class RemoteProducerServer:
         content_type: str,
         csp_nonce: Optional[str] = None,
         extra_headers: Optional[Dict[str, str]] = None,
+        cache_control: str = "no-store, max-age=0",
     ) -> None:
         handler.send_header("Content-Type", content_type)
         handler.send_header("Strict-Transport-Security", "max-age=31536000")
@@ -1876,7 +2056,7 @@ class RemoteProducerServer:
         handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
         handler.send_header("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
         handler.send_header("Vary", "Origin, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site")
-        handler.send_header("Cache-Control", "no-store, max-age=0")
+        handler.send_header("Cache-Control", cache_control)
         if csp_nonce:
             csp = (
                 "default-src 'self'; "
@@ -2282,10 +2462,46 @@ class RemoteProducerServer:
             "web_users": self.web_user_manager.list_users(),
         }
 
+    def _serve_favicon(
+        self,
+        handler: BaseHTTPRequestHandler,
+        path: str,
+        *,
+        send_body: bool = True,
+    ) -> bool:
+        if path == "/favicon.svg":
+            payload = FAVICON_SVG_BYTES
+            content_type = "image/svg+xml; charset=utf-8"
+            extra: Optional[Dict[str, str]] = {"Content-Security-Policy": "default-src 'none'"}
+        elif path == "/favicon.ico":
+            payload = _build_favicon_ico()
+            content_type = "image/x-icon"
+            extra = None
+        elif path == "/apple-touch-icon.png":
+            payload = _build_favicon_png(180, full_bleed=True)
+            content_type = "image/png"
+            extra = None
+        else:
+            return False
+        handler.send_response(HTTPStatus.OK)
+        self._set_security_headers(
+            handler,
+            content_type,
+            extra_headers=extra,
+            cache_control="public, max-age=86400",
+        )
+        handler.send_header("Content-Length", str(len(payload)))
+        handler.end_headers()
+        if send_body:
+            handler.wfile.write(payload)
+        return True
+
     def _handle_http_head(self, handler: BaseHTTPRequestHandler) -> None:
         parsed = urllib.parse.urlsplit(handler.path)
         path = parsed.path or "/"
         query = urllib.parse.parse_qs(parsed.query)
+        if self._serve_favicon(handler, path, send_body=False):
+            return
         if path == "/api/files/download":
             self._handle_file_download(handler, query, send_body=False)
             return
@@ -2475,6 +2691,9 @@ class RemoteProducerServer:
 
         if path == "/ws/producer":
             self._handle_websocket_upgrade(handler, query)
+            return
+
+        if self._serve_favicon(handler, path, send_body=True):
             return
 
         if path == "/api/status":
@@ -3770,6 +3989,10 @@ class RemoteProducerServer:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#111418">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>Alpine Recording Station — Remote Producer Console</title>
 <style>
 :root {{

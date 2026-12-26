@@ -1860,6 +1860,111 @@ class TestRemoteProducerAndSslSuite(unittest.TestCase):
         self.assertIn('lbu include "${ETC_CONFIG_DIR}/ssl"', install_sh)
         self.assertIn("lbu commit", install_sh)
 
+    def test_remote_producer_favicons_and_html_links(self) -> None:
+        import ssl
+        import struct
+        import urllib.request
+        import xml.etree.ElementTree as ET
+        from app.remote_producer import RemoteProducerServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cm = ConfigManager(storage_dir=base / "storage", etc_config_dir=base / "etc")
+            engine = AudioEngine(simulate_if_empty=True)
+            server = RemoteProducerServer(
+                audio_engine=engine,
+                config_manager=cm,
+                host="127.0.0.1",
+                port=0,
+            )
+            self.assertTrue(server.start(port=0))
+            try:
+                port = server.port
+                client_ctx = ssl.create_default_context()
+                client_ctx.check_hostname = False
+                client_ctx.verify_mode = ssl.CERT_NONE
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}),
+                    urllib.request.HTTPSHandler(context=client_ctx),
+                )
+
+                # 1. HTML links on unauthenticated landing page
+                with opener.open(f"https://127.0.0.1:{port}/", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    html = resp.read().decode("utf-8")
+                self.assertIn('<meta name="theme-color" content="#111418">', html)
+                self.assertIn('<link rel="icon" href="/favicon.svg" type="image/svg+xml">', html)
+                self.assertIn('<link rel="icon" href="/favicon.ico" sizes="32x32">', html)
+                self.assertIn('<link rel="apple-touch-icon" href="/apple-touch-icon.png">', html)
+
+                # 2. /favicon.svg (GET & HEAD)
+                with opener.open(f"https://127.0.0.1:{port}/favicon.svg", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(resp.headers.get("Content-Type", "").startswith("image/svg+xml"))
+                    self.assertIn("max-age=86400", resp.headers.get("Cache-Control", ""))
+                    self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(resp.headers.get("Content-Security-Policy"), "default-src 'none'")
+                    svg_bytes = resp.read()
+                svg_text = svg_bytes.decode("utf-8")
+                self.assertNotIn("<script", svg_text.lower())
+                root = ET.fromstring(svg_text)
+                self.assertTrue(root.tag.endswith("svg"))
+                self.assertEqual(root.attrib.get("viewBox"), "0 0 64 64")
+
+                head_svg = urllib.request.Request(f"https://127.0.0.1:{port}/favicon.svg", method="HEAD")
+                with opener.open(head_svg, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Length"), str(len(svg_bytes)))
+                    self.assertEqual(resp.read(), b"")
+
+                # 3. /favicon.ico (GET & HEAD)
+                with opener.open(f"https://127.0.0.1:{port}/favicon.ico", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "image/x-icon")
+                    self.assertIn("max-age=86400", resp.headers.get("Cache-Control", ""))
+                    ico_bytes = resp.read()
+                reserved, img_type, count = struct.unpack_from("<HHH", ico_bytes, 0)
+                self.assertEqual((reserved, img_type, count), (0, 1, 2))
+                found_dims = []
+                for idx in range(count):
+                    w, h, _colors, _res, _planes, bpp, size, offset = struct.unpack_from(
+                        "<BBBBHHII", ico_bytes, 6 + idx * 16
+                    )
+                    self.assertEqual(bpp, 32)
+                    png_slice = ico_bytes[offset : offset + size]
+                    self.assertTrue(png_slice.startswith(b"\x89PNG\r\n\x1a\n"))
+                    ihdr_w, ihdr_h, bit_depth, color_type = struct.unpack_from(">IIBB", png_slice, 16)
+                    self.assertEqual((w, h), (ihdr_w, ihdr_h))
+                    self.assertEqual((bit_depth, color_type), (8, 6))
+                    found_dims.append((ihdr_w, ihdr_h))
+                self.assertEqual(found_dims, [(16, 16), (32, 32)])
+
+                head_ico = urllib.request.Request(f"https://127.0.0.1:{port}/favicon.ico", method="HEAD")
+                with opener.open(head_ico, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Length"), str(len(ico_bytes)))
+                    self.assertEqual(resp.read(), b"")
+
+                # 4. /apple-touch-icon.png (GET & HEAD)
+                with opener.open(f"https://127.0.0.1:{port}/apple-touch-icon.png", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+                    self.assertIn("max-age=86400", resp.headers.get("Cache-Control", ""))
+                    png_bytes = resp.read()
+                self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+                ihdr_w, ihdr_h, bit_depth, color_type = struct.unpack_from(">IIBB", png_bytes, 16)
+                self.assertEqual((ihdr_w, ihdr_h, bit_depth, color_type), (180, 180, 8, 6))
+
+                head_png = urllib.request.Request(
+                    f"https://127.0.0.1:{port}/apple-touch-icon.png", method="HEAD"
+                )
+                with opener.open(head_png, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Length"), str(len(png_bytes)))
+                    self.assertEqual(resp.read(), b"")
+            finally:
+                server.stop()
+
     def test_playback_streams_recorded_audio_and_status_to_remote_producer_even_when_mic_muted(self) -> None:
         import struct
         import time
