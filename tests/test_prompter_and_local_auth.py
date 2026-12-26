@@ -862,5 +862,459 @@ class TestAdminWebSettingsAPI(unittest.TestCase):
         self.assertIn("(Hardware Native)", html)
 
 
+class TestWebFileExplorerAndPermissions(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.storage_dir = base / "storage"
+        self.etc_dir = base / "etc"
+        self.outside_file = base / "secret_outside.txt"
+        self.outside_file.write_text("TOP SECRET OUTSIDE STORAGE", encoding="utf-8")
+
+        self.cfg = ConfigManager(storage_dir=str(self.storage_dir), etc_config_dir=str(self.etc_dir))
+        self.cfg.settings.project_name = "AlphaProject"
+        self.cfg.save()
+        self.alpha_dir = self.cfg.ensure_project_dir("AlphaProject")
+        self.beta_dir = self.cfg.ensure_project_dir("BetaProject")
+        self.empty_dir = self.cfg.ensure_project_dir("EmptyProject")
+        self.ssl_dir = self.storage_dir / "ssl"
+        self.ssl_dir.mkdir(parents=True, exist_ok=True)
+        (self.ssl_dir / "server.key").write_text("PRIVATE KEY DATA", encoding="utf-8")
+
+        # Create valid minimal WAV files (44-byte header + PCM payload)
+        self.wav_bytes_alpha = self._make_wav_bytes(sample_rate=48000, channels=1, bit_depth=16, frames=4800)
+        (self.alpha_dir / "take1.wav").write_bytes(self.wav_bytes_alpha)
+        (self.alpha_dir / "script.html").write_text("<script>alert(1)</script><p>Hi</p>", encoding="utf-8")
+        (self.alpha_dir / ".hidden.wav").write_bytes(self.wav_bytes_alpha)
+        nested = self.alpha_dir / "sub"
+        nested.mkdir(parents=True, exist_ok=True)
+        (nested / "notes.txt").write_text("Nested director notes.", encoding="utf-8")
+
+        self.wav_bytes_beta = self._make_wav_bytes(sample_rate=44100, channels=2, bit_depth=16, frames=4410)
+        (self.beta_dir / "beta_take.wav").write_bytes(self.wav_bytes_beta)
+
+        # Optional symlink pointing outside /storage (skip silently if OS denies symlink privilege)
+        self.symlink_created = False
+        try:
+            os.symlink(self.outside_file, self.alpha_dir / "escape_link.txt")
+            self.symlink_created = True
+        except (OSError, NotImplementedError):
+            self.symlink_created = False
+
+        self.engine = AudioEngine(simulate_if_empty=True)
+        self.server = RemoteProducerServer(
+            audio_engine=self.engine,
+            config_manager=self.cfg,
+            host="127.0.0.1",
+            port=0,
+            runtime_dir=base / "runtime",
+        )
+        self.assertTrue(self.server.start(port=0))
+        self.base_url = f"https://127.0.0.1:{self.server.port}"
+        self.ssl_ctx = ssl._create_unverified_context()
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=self.ssl_ctx),
+        )
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.engine.stop_monitoring()
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _make_wav_bytes(
+        sample_rate: int = 48000, channels: int = 1, bit_depth: int = 16, frames: int = 1000
+    ) -> bytes:
+        import struct
+
+        bytes_per_sample = bit_depth // 8
+        block_align = channels * bytes_per_sample
+        byte_rate = sample_rate * block_align
+        data_size = frames * block_align
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + data_size,
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,
+            channels,
+            sample_rate,
+            byte_rate,
+            block_align,
+            bit_depth,
+            b"data",
+            data_size,
+        )
+        return header + (b"\x01\x02" * (data_size // 2))
+
+    def _raw_req(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        token: str = "",
+        extra_headers: dict | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        headers = {
+            "Origin": self.base_url,
+            "Sec-Fetch-Site": "same-origin",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(req, timeout=5) as resp:
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return (resp.status, hdrs, resp.read())
+        except urllib.error.HTTPError as err:
+            hdrs = {k.lower(): v for k, v in err.headers.items()}
+            return (err.code, hdrs, err.read())
+
+    def _json_req(
+        self, method: str, path: str, body: dict | None = None, token: str = ""
+    ) -> tuple[int, dict]:
+        st, _h, raw = self._raw_req(method, path, body=body, token=token)
+        try:
+            return (st, json.loads(raw.decode("utf-8")))
+        except Exception:
+            return (st, {"raw": raw.decode("utf-8", errors="ignore")})
+
+    def test_rbac_matrix_for_admin_producer_and_session_guest(self) -> None:
+        self.assertTrue(
+            self.server.web_user_manager.add_user("fileadmin", "adminPass123", role="admin")[0]
+        )
+        self.assertTrue(
+            self.server.web_user_manager.add_user(
+                "fileprod", "prodPass123", role="producer", can_download_files=False
+            )[0]
+        )
+
+        # Unauthenticated -> 401
+        for ep in (
+            "/api/files",
+            "/api/files/download?path=AlphaProject/take1.wav",
+            "/api/files/zip?path=AlphaProject",
+        ):
+            st, _ = self._json_req("GET", ep)
+            self.assertEqual(st, 401, ep)
+
+        # Admin login -> full access to /storage root, all projects, download, and ZIP
+        st, a_login = self._json_req(
+            "POST",
+            "/api/login",
+            {"login_mode": "local", "username": "fileadmin", "password": "adminPass123"},
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(a_login["can_download_files"])
+        admin_tok = a_login["auth_token"]
+
+        st, root_list = self._json_req("GET", "/api/files", token=admin_tok)
+        self.assertEqual(st, 200)
+        self.assertEqual(root_list["scope"], "all")
+        root_names = [e["name"] for e in root_list["entries"]]
+        self.assertIn("AlphaProject", root_names)
+        self.assertIn("BetaProject", root_names)
+        self.assertNotIn("ssl", root_names)
+        self.assertNotIn(".alpine-recorder", root_names)
+
+        # Producer without download permission -> 403 and canDownloadFiles = false in HTML
+        st, p_login = self._json_req(
+            "POST",
+            "/api/login",
+            {"login_mode": "local", "username": "fileprod", "password": "prodPass123"},
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(p_login["can_download_files"])
+        prod_tok = p_login["auth_token"]
+
+        for ep in (
+            "/api/files",
+            "/api/files/download?path=AlphaProject/take1.wav",
+            "/api/files/zip?path=AlphaProject",
+        ):
+            st, _ = self._json_req("GET", ep, token=prod_tok)
+            self.assertEqual(st, 403, ep)
+
+        st_html, _h, html_bytes = self._raw_req("GET", "/", token=prod_tok)
+        self.assertEqual(st_html, 200)
+        html_prod = html_bytes.decode("utf-8")
+        self.assertIn("let canDownloadFiles = false;", html_prod)
+        for token_str in (
+            'id="nav-tab-files"',
+            'id="panel-files"',
+            'id="files-table"',
+            'id="file-preview-audio"',
+            'id="set-allow-guest-downloads"',
+            'id="webuser-allow-downloads"',
+            'id="btn-webuser-save-perms"',
+        ):
+            self.assertIn(token_str, html_prod)
+
+        # Grant producer download permission live via admin API -> immediate 200 on existing token
+        st, perm_res = self._json_req(
+            "POST",
+            "/api/admin/web-users/permissions",
+            {"username": "fileprod", "role": "producer", "can_download_files": True},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 200, perm_res)
+        st, plist = self._json_req("GET", "/api/files?path=BetaProject", token=prod_tok)
+        self.assertEqual(st, 200)
+        self.assertEqual([e["name"] for e in plist["entries"]], ["beta_take.wav"])
+        st, _h, dl = self._raw_req(
+            "GET", "/api/files/download?path=BetaProject/beta_take.wav", token=prod_tok
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(dl, self.wav_bytes_beta)
+
+        # Revoke permission -> immediate 403
+        st, _ = self._json_req(
+            "POST",
+            "/api/admin/web-users/permissions",
+            {"username": "fileprod", "can_download_files": False},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 200)
+        st, _ = self._json_req("GET", "/api/files", token=prod_tok)
+        self.assertEqual(st, 403)
+
+        # Last-admin demotion protection -> 400
+        st, demote = self._json_req(
+            "POST",
+            "/api/admin/web-users/permissions",
+            {"username": "fileadmin", "role": "producer"},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 400)
+        self.assertIn("last remaining administrator", demote["error"].lower())
+
+        # Session guest with guest downloads disabled -> 403
+        st, g_login = self._json_req(
+            "POST",
+            "/api/login",
+            {
+                "session_id": self.server.session.session_id,
+                "password": self.server.session.session_passcode,
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(g_login["can_download_files"])
+        guest_tok = g_login["auth_token"]
+        st, _ = self._json_req("GET", "/api/files", token=guest_tok)
+        self.assertEqual(st, 403)
+
+        # Enable guest downloads -> active project only (other projects return 403)
+        st, _ = self._json_req(
+            "POST",
+            "/api/admin/remote/settings",
+            {"allow_guest_downloads": True},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 200)
+
+        st, g_list = self._json_req("GET", "/api/files", token=guest_tok)
+        self.assertEqual(st, 200)
+        self.assertEqual(g_list["scope"], "active_project")
+        self.assertEqual(g_list["current_path"], "AlphaProject")
+        names = [e["name"] for e in g_list["entries"]]
+        self.assertIn("take1.wav", names)
+        self.assertNotIn(".hidden.wav", names)
+        if self.symlink_created:
+            self.assertNotIn("escape_link.txt", names)
+
+        st, _h, g_dl = self._raw_req(
+            "GET", "/api/files/download?path=AlphaProject/take1.wav", token=guest_tok
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(g_dl, self.wav_bytes_alpha)
+
+        st, _ = self._json_req("GET", "/api/files?path=BetaProject", token=guest_tok)
+        self.assertEqual(st, 403)
+        st, _ = self._json_req(
+            "GET", "/api/files/download?path=BetaProject/beta_take.wav", token=guest_tok
+        )
+        self.assertEqual(st, 403)
+        st, _ = self._json_req("GET", "/api/files/zip?path=BetaProject", token=guest_tok)
+        self.assertEqual(st, 403)
+
+        # Switch active project -> guest immediately switches to BetaProject and loses AlphaProject
+        st, _ = self._json_req(
+            "POST",
+            "/api/projects/select",
+            {"project_name": "BetaProject"},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 200)
+        st, _ = self._json_req("GET", "/api/files?path=AlphaProject", token=guest_tok)
+        self.assertEqual(st, 403)
+        st, g_beta = self._json_req("GET", "/api/files", token=guest_tok)
+        self.assertEqual(st, 200)
+        self.assertEqual(g_beta["current_path"], "BetaProject")
+
+    def test_path_traversal_xss_range_head_and_streaming_zip(self) -> None:
+        import io
+        import zipfile
+
+        self.assertTrue(
+            self.server.web_user_manager.add_user("secadmin", "adminPass123", role="admin")[0]
+        )
+        st, login = self._json_req(
+            "POST",
+            "/api/login",
+            {"login_mode": "local", "username": "secadmin", "password": "adminPass123"},
+        )
+        self.assertEqual(st, 200)
+        tok = login["auth_token"]
+
+        # Reject path traversal, backslashes, hidden/protected directories, and symlinks
+        bad_paths = [
+            "../etc/passwd",
+            "AlphaProject/../../secret_outside.txt",
+            "%2e%2e/secret_outside.txt",
+            "AlphaProject\\take1.wav",
+            ".alpine-recorder/settings.json",
+            "ssl/server.key",
+            "AlphaProject/.hidden.wav",
+        ]
+        if self.symlink_created:
+            bad_paths.append("AlphaProject/escape_link.txt")
+        for bp in bad_paths:
+            q = urllib.parse.quote(bp, safe="")
+            st, _ = self._json_req("GET", f"/api/files/download?path={q}", token=tok)
+            self.assertIn(st, (400, 403, 404), f"Expected rejection for {bp}, got {st}")
+
+        # Non-audio HTML file MUST be forced to attachment even with inline=1
+        st, hdrs, _body = self._raw_req(
+            "GET", "/api/files/download?path=AlphaProject/script.html&inline=1", token=tok
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(hdrs.get("content-disposition", "").startswith("attachment;"))
+        self.assertNotIn("text/html", hdrs.get("content-type", ""))
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+
+        # Audio file preview with inline=1
+        st, hdrs, body = self._raw_req(
+            "GET", "/api/files/download?path=AlphaProject/take1.wav&inline=1", token=tok
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("content-type"), "audio/wav")
+        self.assertTrue(hdrs.get("content-disposition", "").startswith("inline;"))
+        self.assertEqual(hdrs.get("accept-ranges"), "bytes")
+        self.assertEqual(body, self.wav_bytes_alpha)
+
+        # HTTP Range 206 Partial Content (RIFF header)
+        st, hdrs, body = self._raw_req(
+            "GET",
+            "/api/files/download?path=AlphaProject/take1.wav",
+            token=tok,
+            extra_headers={"Range": "bytes=0-43"},
+        )
+        self.assertEqual(st, 206)
+        self.assertEqual(body, self.wav_bytes_alpha[:44])
+        self.assertEqual(
+            hdrs.get("content-range"), f"bytes 0-43/{len(self.wav_bytes_alpha)}"
+        )
+
+        # Invalid Range -> 416
+        st, hdrs, _body = self._raw_req(
+            "GET",
+            "/api/files/download?path=AlphaProject/take1.wav",
+            token=tok,
+            extra_headers={"Range": "bytes=9999999-"},
+        )
+        self.assertEqual(st, 416)
+        self.assertEqual(hdrs.get("content-range"), f"bytes */{len(self.wav_bytes_alpha)}")
+
+        # HEAD request -> 200 with Content-Length and empty body
+        st, hdrs, body = self._raw_req(
+            "HEAD", "/api/files/download?path=AlphaProject/take1.wav", token=tok
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("content-length"), str(len(self.wav_bytes_alpha)))
+        self.assertEqual(body, b"")
+
+        # Streamed folder ZIP archive integrity & hidden/symlink exclusion
+        st, hdrs, zip_bytes = self._raw_req(
+            "GET", "/api/files/zip?path=AlphaProject", token=tok
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("content-type"), "application/zip")
+        self.assertTrue(hdrs.get("content-disposition", "").startswith("attachment;"))
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            self.assertIsNone(zf.testzip())
+            names = zf.namelist()
+            self.assertIn("AlphaProject/take1.wav", names)
+            self.assertIn("AlphaProject/sub/notes.txt", names)
+            self.assertNotIn("AlphaProject/.hidden.wav", names)
+            if self.symlink_created:
+                self.assertNotIn("AlphaProject/escape_link.txt", names)
+            self.assertEqual(zf.read("AlphaProject/take1.wav"), self.wav_bytes_alpha)
+            self.assertEqual(zf.read("AlphaProject/sub/notes.txt"), b"Nested director notes.")
+
+        # Empty folder ZIP -> 400
+        st, empty_zip = self._json_req("GET", "/api/files/zip?path=EmptyProject", token=tok)
+        self.assertEqual(st, 400)
+        self.assertIn("empty", empty_zip["error"].lower())
+
+    def test_cli_user_download_permissions_flags(self) -> None:
+        import contextlib
+        import io
+        from app.web_auth import run_user_cli
+
+        rt_dir = str(Path(self._tmp.name) / "runtime")
+        common = [
+            "--config-dir",
+            str(self.etc_dir),
+            "--storage-dir",
+            str(self.storage_dir),
+            "--runtime-dir",
+            rt_dir,
+            "--json",
+        ]
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = run_user_cli(
+                [
+                    "add",
+                    "cliprod",
+                    "--password",
+                    "clipass123",
+                    "--role",
+                    "producer",
+                    "--allow-downloads",
+                    *common,
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(buf.getvalue())["live_reloaded"])
+
+        acct = self.server.web_user_manager.get_user("cliprod")
+        self.assertIsNotNone(acct)
+        self.assertEqual(acct.role, "producer")  # type: ignore[union-attr]
+        self.assertTrue(acct.effective_can_download_files)  # type: ignore[union-attr]
+
+        # Revoke downloads via CLI without changing role
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = run_user_cli(["permissions", "cliprod", "--deny-downloads", *common])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(buf.getvalue())["live_reloaded"])
+
+        acct2 = self.server.web_user_manager.get_user("cliprod")
+        self.assertIsNotNone(acct2)
+        self.assertEqual(acct2.role, "producer")  # type: ignore[union-attr]
+        self.assertFalse(acct2.effective_can_download_files)  # type: ignore[union-attr]
+
+
 if __name__ == "__main__":
     unittest.main()

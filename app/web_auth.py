@@ -88,14 +88,20 @@ class WebUserAccount:
     username: str
     password_hash: str
     role: str = "admin"  # 'admin' = full standing project & script access
+    can_download_files: bool = False
     token_version: int = 1
     created_at: float = 0.0
     updated_at: float = 0.0
+
+    @property
+    def effective_can_download_files(self) -> bool:
+        return True if self.role == "admin" else bool(self.can_download_files)
 
     def to_public_dict(self) -> Dict[str, Any]:
         return {
             "username": self.username,
             "role": self.role,
+            "can_download_files": self.effective_can_download_files,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -146,10 +152,19 @@ class WebUserManager:
                             phash = str(item.get("password_hash") or "").strip()
                             if not uname or not phash:
                                 continue
+                            role_val = str(item.get("role") or "admin")
+                            raw_dl = item.get("can_download_files")
+                            if role_val == "admin":
+                                can_dl = True
+                            elif raw_dl is None:
+                                can_dl = (role_val == "admin")
+                            else:
+                                can_dl = bool(raw_dl)
                             acct = WebUserAccount(
                                 username=uname,
                                 password_hash=phash,
-                                role=str(item.get("role") or "admin"),
+                                role=role_val,
+                                can_download_files=can_dl,
                                 token_version=max(1, int(item.get("token_version") or 1)),
                                 created_at=float(item.get("created_at") or 0.0),
                                 updated_at=float(item.get("updated_at") or 0.0),
@@ -212,7 +227,11 @@ class WebUserManager:
             return self._users.get(key)
 
     def add_user(
-        self, username: str, password: str, role: str = "admin"
+        self,
+        username: str,
+        password: str,
+        role: str = "admin",
+        can_download_files: Optional[bool] = None,
     ) -> Tuple[bool, str]:
         ok_u, res_u = validate_web_username(username)
         if not ok_u:
@@ -221,6 +240,7 @@ class WebUserManager:
         if not ok_p:
             return (False, err_p)
         clean_role = "admin" if str(role or "admin").strip().lower() != "producer" else "producer"
+        allow_dl = True if clean_role == "admin" else bool(can_download_files)
         now = time.time()
         with self._lock:
             key = res_u.lower()
@@ -230,12 +250,43 @@ class WebUserManager:
                 username=res_u,
                 password_hash=hash_password(password),
                 role=clean_role,
+                can_download_files=allow_dl,
                 token_version=1,
                 created_at=now,
                 updated_at=now,
             )
             self._save_locked(commit_lbu=True)
         return (True, f"Added local Web UI login '{res_u}'.")
+
+    def update_user_permissions(
+        self,
+        username: str,
+        *,
+        role: Optional[str] = None,
+        can_download_files: Optional[bool] = None,
+    ) -> Tuple[bool, str]:
+        """Update role and/or file download permission for a local Web UI account."""
+        key = (username or "").strip().lower()
+        with self._lock:
+            acct = self._users.get(key)
+            if acct is None:
+                return (False, f"User '{username}' not found.")
+            if role is not None:
+                acct.role = "admin" if str(role).strip().lower() != "producer" else "producer"
+            if acct.role == "admin":
+                acct.can_download_files = True
+            elif can_download_files is not None:
+                acct.can_download_files = bool(can_download_files)
+            acct.updated_at = time.time()
+            self._save_locked(commit_lbu=True)
+            uname = acct.username
+            role_out = acct.role
+            dl_out = acct.effective_can_download_files
+        dl_label = "enabled" if dl_out else "disabled"
+        return (
+            True,
+            f"Updated permissions for '{uname}' (role: {role_out}, downloads: {dl_label}).",
+        )
 
     def change_password(self, username: str, new_password: str) -> Tuple[bool, str]:
         ok_p, err_p = validate_web_password(new_password)
@@ -384,14 +435,28 @@ def run_user_cli(argv: Optional[List[str]] = None) -> int:
         "action",
         nargs="?",
         default="list",
-        choices=["list", "ls", "add", "passwd", "password", "chpasswd", "remove", "rm", "delete", "del"],
-        help="Action to perform: list, add, passwd, or remove.",
+        choices=[
+            "list",
+            "ls",
+            "add",
+            "passwd",
+            "password",
+            "chpasswd",
+            "permissions",
+            "perms",
+            "update",
+            "remove",
+            "rm",
+            "delete",
+            "del",
+        ],
+        help="Action to perform: list, add, passwd, permissions, or remove.",
     )
     parser.add_argument(
         "username",
         nargs="?",
         default=None,
-        help="Local Web UI username (required for add, passwd, remove).",
+        help="Local Web UI username (required for add, passwd, permissions, remove).",
     )
     parser.add_argument(
         "--password",
@@ -405,9 +470,19 @@ def run_user_cli(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--role",
-        default="admin",
+        default=None,
         choices=["admin", "producer"],
-        help="Account role (default: admin).",
+        help="Account role (defaults to 'admin' for add; optional for permissions).",
+    )
+    parser.add_argument(
+        "--allow-downloads",
+        action="store_true",
+        help="Grant File Explorer and download permission to a producer account.",
+    )
+    parser.add_argument(
+        "--deny-downloads",
+        action="store_true",
+        help="Revoke File Explorer and download permission from a producer account.",
     )
     parser.add_argument(
         "--json",
@@ -430,6 +505,14 @@ def run_user_cli(argv: Optional[List[str]] = None) -> int:
 
     act = args.action.lower()
 
+    if args.allow_downloads and args.deny_downloads:
+        msg = "Cannot pass both --allow-downloads and --deny-downloads."
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(f"[FAIL] {msg}", file=sys.stderr)
+        return 2
+
     if act in ("list", "ls"):
         users = mgr.list_users()
         if args.json:
@@ -440,7 +523,10 @@ def run_user_cli(argv: Optional[List[str]] = None) -> int:
         else:
             print("Defined Local Web UI Accounts:")
             for u in users:
-                print(f"  - {u['username']}  (role: {u.get('role', 'admin')})")
+                dl_status = "enabled" if u.get("can_download_files") else "disabled"
+                print(
+                    f"  - {u['username']}  (role: {u.get('role', 'admin')}, downloads: {dl_status})"
+                )
         return 0
 
     if not args.username:
@@ -459,7 +545,14 @@ def run_user_cli(argv: Optional[List[str]] = None) -> int:
             else:
                 print(f"[FAIL] {pw_or_err}", file=sys.stderr)
             return 1
-        ok, msg = mgr.add_user(args.username, pw_or_err, role=args.role)
+        target_role = args.role if args.role is not None else "admin"
+        allow_dl = True if target_role == "admin" else bool(args.allow_downloads)
+        ok, msg = mgr.add_user(
+            args.username,
+            pw_or_err,
+            role=target_role,
+            can_download_files=allow_dl,
+        )
     elif act in ("passwd", "password", "chpasswd"):
         ok_pw, pw_or_err = _read_cli_password(args, "New Password")
         if not ok_pw:
@@ -469,6 +562,19 @@ def run_user_cli(argv: Optional[List[str]] = None) -> int:
                 print(f"[FAIL] {pw_or_err}", file=sys.stderr)
             return 1
         ok, msg = mgr.change_password(args.username, pw_or_err)
+    elif act in ("permissions", "perms", "update"):
+        can_dl: Optional[bool]
+        if args.allow_downloads:
+            can_dl = True
+        elif args.deny_downloads:
+            can_dl = False
+        else:
+            can_dl = None
+        ok, msg = mgr.update_user_permissions(
+            args.username,
+            role=args.role,
+            can_download_files=can_dl,
+        )
     else:
         ok, msg = mgr.remove_user(args.username)
 

@@ -27,6 +27,7 @@ import ipaddress
 import json
 import logging
 import math
+import mimetypes
 import os
 import re
 import secrets
@@ -36,12 +37,13 @@ import struct
 import threading
 import time
 import urllib.parse
+import zlib
 from collections import deque
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
@@ -82,7 +84,258 @@ MAX_WS_CLIENTS = 10
 MAX_HTTP_POST_BYTES = 16384
 MAX_SCRIPT_POST_BYTES = 524288
 HTTP_SOCKET_TIMEOUT_SEC = 10.0
+FILE_STREAM_SOCKET_TIMEOUT_SEC = 60.0
 WS_IDLE_TIMEOUT_SEC = 35.0
+STREAM_CHUNK_BYTES = 65536
+
+_SAFE_INLINE_AUDIO_MIMES: Dict[str, str] = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".opus": "audio/opus",
+    ".webm": "audio/webm",
+}
+
+_ZIP_UINT32_MAX = 0xFFFFFFFF
+_ZIP_UINT16_MAX = 0xFFFF
+
+
+def _dos_datetime(mtime: float) -> Tuple[int, int]:
+    """Convert a POSIX timestamp to DOS (time, date) 16-bit integers."""
+    try:
+        tm = time.localtime(mtime)
+        year = tm.tm_year
+        if year < 1980:
+            return (0, (1 << 5) | 1)
+        if year > 2107:
+            year = 2107
+        dos_time = (tm.tm_hour << 11) | (tm.tm_min << 5) | (tm.tm_sec // 2)
+        dos_date = ((year - 1980) << 9) | (tm.tm_mon << 5) | tm.tm_mday
+        return (dos_time & 0xFFFF, dos_date & 0xFFFF)
+    except Exception:
+        return (0, (1 << 5) | 1)
+
+
+def _iter_streaming_zip_chunks(
+    files: List[Tuple[Path, str]], chunk_size: int = STREAM_CHUNK_BYTES
+) -> Iterator[bytes]:
+    """Yield a valid ZIP_STORED archive in O(1) RAM with zero temp files.
+
+    Supports UTF-8 filenames, data descriptors (bit 3), and ZIP64 extensions
+    when individual files, offsets, or entry counts exceed 32-bit limits.
+    """
+    cd_entries: List[Tuple[bytes, int, int, int, int, int, bool]] = []
+    offset = 0
+
+    for file_path, arcname in files:
+        try:
+            st = file_path.stat()
+            if not file_path.is_file() or file_path.is_symlink():
+                continue
+        except OSError:
+            continue
+
+        arc_bytes = arcname.encode("utf-8", errors="replace")
+        dos_time, dos_date = _dos_datetime(st.st_mtime)
+        use_zip64 = int(st.st_size) >= _ZIP_UINT32_MAX
+        ver_needed = 45 if use_zip64 else 20
+        flags = 0x0808  # bit 3: data descriptor, bit 11: UTF-8 filename
+
+        local_header_offset = offset
+        extra_local = b""
+        if use_zip64:
+            # ZIP64 extra field with zero placeholder sizes (actual sizes in data descriptor)
+            extra_local = struct.pack("<HHQQ", 0x0001, 16, 0, 0)
+
+        lfh = (
+            struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50,
+                ver_needed,
+                flags,
+                0,  # method: ZIP_STORED
+                dos_time,
+                dos_date,
+                0,  # crc32 in data descriptor
+                0,  # comp_size in data descriptor
+                0,  # uncomp_size in data descriptor
+                len(arc_bytes),
+                len(extra_local),
+            )
+            + arc_bytes
+            + extra_local
+        )
+        yield lfh
+        offset += len(lfh)
+
+        crc = 0
+        size = 0
+        try:
+            with file_path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    crc = zlib.crc32(chunk, crc) & 0xFFFFFFFF
+                    size += len(chunk)
+                    offset += len(chunk)
+                    yield chunk
+        except OSError:
+            # File disappeared mid-stream; finish descriptor with bytes already emitted
+            pass
+
+        entry_zip64 = use_zip64 or size >= _ZIP_UINT32_MAX
+        if entry_zip64:
+            dd = struct.pack("<IIQQ", 0x08074B50, crc, size, size)
+        else:
+            dd = struct.pack("<IIII", 0x08074B50, crc, size, size)
+        yield dd
+        offset += len(dd)
+
+        cd_entries.append(
+            (arc_bytes, dos_time, dos_date, crc, size, local_header_offset, entry_zip64)
+        )
+
+    cd_offset = offset
+    cd_size = 0
+    for arc_bytes, dos_time, dos_date, crc, size, lfh_offset, entry_zip64 in cd_entries:
+        need_size_64 = entry_zip64 or size >= _ZIP_UINT32_MAX
+        need_off_64 = lfh_offset >= _ZIP_UINT32_MAX
+        ver_needed = 45 if (need_size_64 or need_off_64) else 20
+
+        extra_parts: List[bytes] = []
+        if need_size_64:
+            extra_parts.append(struct.pack("<QQ", size, size))
+        if need_off_64:
+            extra_parts.append(struct.pack("<Q", lfh_offset))
+        extra_data = b"".join(extra_parts)
+        extra_cd = struct.pack("<HH", 0x0001, len(extra_data)) + extra_data if extra_data else b""
+
+        cdh = (
+            struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014B50,
+                45 if (need_size_64 or need_off_64) else 20,  # version made by
+                ver_needed,
+                0x0808,
+                0,  # method: ZIP_STORED
+                dos_time,
+                dos_date,
+                crc,
+                _ZIP_UINT32_MAX if need_size_64 else size,
+                _ZIP_UINT32_MAX if need_size_64 else size,
+                len(arc_bytes),
+                len(extra_cd),
+                0,  # file comment length
+                0,  # disk number start
+                0,  # internal file attrs
+                0,  # external file attrs
+                _ZIP_UINT32_MAX if need_off_64 else lfh_offset,
+            )
+            + arc_bytes
+            + extra_cd
+        )
+        yield cdh
+        cd_size += len(cdh)
+
+    num_entries = len(cd_entries)
+    need_eocd_64 = (
+        num_entries >= _ZIP_UINT16_MAX
+        or cd_offset >= _ZIP_UINT32_MAX
+        or cd_size >= _ZIP_UINT32_MAX
+    )
+    if need_eocd_64:
+        eocd64_offset = cd_offset + cd_size
+        eocd64 = struct.pack(
+            "<IQHHIIQQQQ",
+            0x06064B50,
+            44,
+            45,
+            45,
+            0,
+            0,
+            num_entries,
+            num_entries,
+            cd_size,
+            cd_offset,
+        )
+        locator64 = struct.pack("<IIQI", 0x07064B50, 0, eocd64_offset, 1)
+        yield eocd64
+        yield locator64
+
+    eocd = struct.pack(
+        "<IHHHHIIH",
+        0x06054B50,
+        0,
+        0,
+        min(num_entries, _ZIP_UINT16_MAX),
+        min(num_entries, _ZIP_UINT16_MAX),
+        min(cd_size, _ZIP_UINT32_MAX),
+        min(cd_offset, _ZIP_UINT32_MAX),
+        0,
+    )
+    yield eocd
+
+
+def _make_content_disposition(disposition: str, filename: str) -> str:
+    """Build an RFC 6266 Content-Disposition header safe against header injection."""
+    clean = re.sub(r"[\r\n\x00-\x1f]+", "_", str(filename or "download")).strip() or "download"
+    ascii_fallback = (
+        clean.replace("\\", "_").replace('"', "_")
+        .encode("ascii", errors="replace")
+        .decode("ascii")
+        .replace("?", "_")
+    )
+    if not ascii_fallback:
+        ascii_fallback = "download"
+    utf8_quoted = urllib.parse.quote(clean, safe="!#$&+-.^_`|~")
+    return f"{disposition}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_quoted}"
+
+
+def _parse_single_byte_range(
+    range_header: str, file_size: int
+) -> Tuple[str, int, int]:
+    """Parse an HTTP Range header for a single byte range.
+
+    Returns ``(status, start, end)`` where ``status`` is one of:
+    ``"none"``, ``"ok"``, or ``"unsatisfiable"``.
+    """
+    raw = (range_header or "").strip()
+    if not raw:
+        return ("none", 0, max(0, file_size - 1))
+    if not raw.lower().startswith("bytes="):
+        return ("none", 0, max(0, file_size - 1))
+    spec = raw[6:].strip()
+    if "," in spec:
+        spec = spec.split(",", 1)[0].strip()
+    m = re.match(r"^(\d*)-(\d*)$", spec)
+    if not m:
+        return ("unsatisfiable", 0, 0)
+    start_s, end_s = m.group(1), m.group(2)
+    if not start_s and not end_s:
+        return ("unsatisfiable", 0, 0)
+    if file_size <= 0:
+        return ("unsatisfiable", 0, 0)
+
+    if start_s:
+        start = int(start_s)
+        if start >= file_size:
+            return ("unsatisfiable", 0, 0)
+        end = int(end_s) if end_s else file_size - 1
+        if end < start:
+            return ("unsatisfiable", 0, 0)
+        end = min(end, file_size - 1)
+    else:
+        suffix = int(end_s)
+        if suffix <= 0:
+            return ("unsatisfiable", 0, 0)
+        start = max(0, file_size - suffix)
+        end = file_size - 1
+
+    return ("ok", start, end)
 
 # Binary WebSocket frame headers
 FRAME_TALENT_AUDIO = 0x01     # Server -> Producer: [0x01, flags, sample_rate_div100_le16, int16_pcm...]
@@ -463,6 +716,7 @@ class AuthPrincipal:
     username: str
     role: str  # "guest" or "admin"/"producer"
     session_id: str
+    can_download_files: bool = False
 
     @property
     def is_local(self) -> bool:
@@ -1120,6 +1374,9 @@ class RemoteProducerServer:
                 def do_GET(self) -> None:
                     server_ref._handle_http_get(self)
 
+                def do_HEAD(self) -> None:
+                    server_ref._handle_http_head(self)
+
                 def do_POST(self) -> None:
                     server_ref._handle_http_post(self)
 
@@ -1441,6 +1698,9 @@ class RemoteProducerServer:
             "allow_project_rename": bool(
                 getattr(settings, "remote_producer_allow_project_rename", False)
             ),
+            "allow_guest_downloads": bool(
+                getattr(settings, "remote_producer_allow_guest_downloads", False)
+            ),
             "connected_producers": int(self.connected_client_count),
             "take_count": int(extra.get("take_count", 0)),
             "active_take_name": str(active_take),
@@ -1720,6 +1980,9 @@ class RemoteProducerServer:
                 username=self.session.session_id,
                 role="guest",
                 session_id=self.session.session_id,
+                can_download_files=bool(
+                    getattr(self.config_manager.settings, "remote_producer_allow_guest_downloads", False)
+                ),
             )
         local_user = self.web_user_manager.verify_auth_token(token)
         if local_user is not None:
@@ -1728,6 +1991,7 @@ class RemoteProducerServer:
                 username=local_user.username,
                 role=local_user.role,
                 session_id=self.session.session_id,
+                can_download_files=local_user.effective_can_download_files,
             )
         return None
 
@@ -1755,6 +2019,80 @@ class RemoteProducerServer:
             )
             return None
         return principal
+
+    def _require_file_access(
+        self, handler: BaseHTTPRequestHandler, query_params: Dict[str, List[str]]
+    ) -> Optional[AuthPrincipal]:
+        principal = self._authenticate_request(handler, query_params)
+        if principal is None:
+            self._send_json(
+                handler,
+                HTTPStatus.UNAUTHORIZED,
+                {"ok": False, "error": "Authentication required"},
+            )
+            return None
+        if not principal.can_download_files:
+            self._send_json(
+                handler,
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "File Explorer and download permission is not enabled for this session/account."},
+            )
+            return None
+        return principal
+
+    def _resolve_authorized_storage_path(
+        self,
+        handler: BaseHTTPRequestHandler,
+        principal: AuthPrincipal,
+        raw_rel_path: str,
+        *,
+        allow_root_dir: bool,
+    ) -> Optional[Tuple[Path, str]]:
+        active_clean = sanitize_project_name(self.config_manager.settings.project_name)
+        raw = str(raw_rel_path or "")
+
+        if principal.is_local:
+            target, norm_rel, err = self.config_manager.resolve_safe_storage_path(raw)
+            if target is None:
+                self._send_json(handler, HTTPStatus.BAD_REQUEST, {"ok": False, "error": err})
+                return None
+            if not allow_root_dir and not norm_rel:
+                self._send_json(
+                    handler,
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "A specific file or project folder path is required."},
+                )
+                return None
+            return (target, norm_rel)
+
+        # Session guests are strictly restricted to the active project folder
+        if raw.strip("/") == "":
+            if not allow_root_dir:
+                self._send_json(
+                    handler,
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "A specific file path is required."},
+                )
+                return None
+            target, norm_rel, err = self.config_manager.resolve_safe_storage_path(active_clean)
+            if target is None:
+                self._send_json(handler, HTTPStatus.BAD_REQUEST, {"ok": False, "error": err})
+                return None
+            return (target, norm_rel)
+
+        target, norm_rel, err = self.config_manager.resolve_safe_storage_path(raw)
+        if target is None:
+            self._send_json(handler, HTTPStatus.BAD_REQUEST, {"ok": False, "error": err})
+            return None
+        first_seg = norm_rel.split("/", 1)[0]
+        if first_seg != active_clean:
+            self._send_json(
+                handler,
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Session guests can only access files in the active project."},
+            )
+            return None
+        return (target, norm_rel)
 
     def _notify_settings_changed(self) -> None:
         if self.on_settings_changed is not None:
@@ -1933,6 +2271,7 @@ class RemoteProducerServer:
                 "connected_clients": sess_info["connected_clients"],
                 "send_talent_mic": bool(self.audio_engine.talent_mic_send_enabled),
                 "allow_project_rename": bool(getattr(s, "remote_producer_allow_project_rename", False)),
+                "allow_guest_downloads": bool(getattr(s, "remote_producer_allow_guest_downloads", False)),
                 "max_login_attempts": int(getattr(s, "remote_producer_max_login_attempts", 5) or 5),
                 "lockout_window_sec": int(getattr(s, "remote_producer_lockout_window_sec", 300) or 300),
                 "ban_duration_sec": int(getattr(s, "remote_producer_ban_duration_sec", 900) or 900),
@@ -1942,6 +2281,192 @@ class RemoteProducerServer:
             "ssl": self._build_ssl_summary_dict(),
             "web_users": self.web_user_manager.list_users(),
         }
+
+    def _handle_http_head(self, handler: BaseHTTPRequestHandler) -> None:
+        parsed = urllib.parse.urlsplit(handler.path)
+        path = parsed.path or "/"
+        query = urllib.parse.parse_qs(parsed.query)
+        if path == "/api/files/download":
+            self._handle_file_download(handler, query, send_body=False)
+            return
+        handler.send_response(HTTPStatus.NOT_FOUND)
+        self._set_security_headers(handler, "application/json; charset=utf-8")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    def _handle_file_download(
+        self,
+        handler: BaseHTTPRequestHandler,
+        query: Dict[str, List[str]],
+        *,
+        send_body: bool = True,
+    ) -> None:
+        if not self._is_same_origin_request(handler):
+            self._send_json(handler, HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin request rejected"})
+            return
+        principal = self._require_file_access(handler, query)
+        if principal is None:
+            return
+
+        raw_path = (query.get("path") or [""])[0]
+        resolved = self._resolve_authorized_storage_path(
+            handler, principal, raw_path, allow_root_dir=False
+        )
+        if resolved is None:
+            return
+        target_path, _norm_rel = resolved
+        try:
+            if target_path.is_symlink() or not target_path.is_file():
+                self._send_json(handler, HTTPStatus.NOT_FOUND, {"ok": False, "error": "File not found."})
+                return
+            file_size = max(0, int(target_path.stat().st_size))
+        except OSError:
+            self._send_json(handler, HTTPStatus.NOT_FOUND, {"ok": False, "error": "File not found."})
+            return
+
+        ext = target_path.suffix.lower()
+        want_inline = (query.get("inline") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+        if ext in _SAFE_INLINE_AUDIO_MIMES:
+            content_type = _SAFE_INLINE_AUDIO_MIMES[ext]
+            disposition = "inline" if want_inline else "attachment"
+        else:
+            # Never serve arbitrary files (e.g. .html/.svg/.js) inline to prevent stored XSS
+            guessed, _enc = mimetypes.guess_type(target_path.name)
+            content_type = guessed if (guessed and not guessed.startswith("text/html") and guessed != "image/svg+xml") else "application/octet-stream"
+            disposition = "attachment"
+
+        cd_header = _make_content_disposition(disposition, target_path.name)
+        range_hdr = handler.headers.get("Range", "")
+        r_status, start, end = _parse_single_byte_range(range_hdr, file_size)
+
+        if r_status == "unsatisfiable":
+            handler.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self._set_security_headers(
+                handler,
+                "text/plain; charset=utf-8",
+                extra_headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes */{file_size}",
+                },
+            )
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+
+        if r_status == "ok":
+            status_code = HTTPStatus.PARTIAL_CONTENT
+            content_len = (end - start) + 1
+            extra = {
+                "Content-Disposition": cd_header,
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+            }
+        else:
+            status_code = HTTPStatus.OK
+            start = 0
+            end = max(0, file_size - 1)
+            content_len = file_size
+            extra = {
+                "Content-Disposition": cd_header,
+                "Accept-Ranges": "bytes",
+            }
+
+        handler.send_response(status_code)
+        self._set_security_headers(handler, content_type, extra_headers=extra)
+        handler.send_header("Content-Length", str(content_len))
+        handler.end_headers()
+
+        if not send_body or content_len <= 0:
+            return
+
+        try:
+            handler.connection.settimeout(FILE_STREAM_SOCKET_TIMEOUT_SEC)
+        except OSError:
+            pass
+
+        remaining = content_len
+        try:
+            with target_path.open("rb") as fh:
+                if start > 0:
+                    fh.seek(start)
+                while remaining > 0:
+                    chunk = fh.read(min(STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+                    remaining -= len(chunk)
+            handler.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            handler.close_connection = True
+
+    def _handle_folder_zip_download(
+        self, handler: BaseHTTPRequestHandler, query: Dict[str, List[str]]
+    ) -> None:
+        if not self._is_same_origin_request(handler):
+            self._send_json(handler, HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin request rejected"})
+            return
+        principal = self._require_file_access(handler, query)
+        if principal is None:
+            return
+
+        raw_path = (query.get("path") or [""])[0]
+        resolved = self._resolve_authorized_storage_path(
+            handler, principal, raw_path, allow_root_dir=(not principal.is_local)
+        )
+        if resolved is None:
+            return
+        _target_path, norm_rel = resolved
+        if not norm_rel:
+            self._send_json(
+                handler,
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": "Select a specific project folder to download as ZIP."},
+            )
+            return
+
+        ok, err, folder_dir, files = self.config_manager.collect_safe_files_for_zip(norm_rel)
+        if not ok or folder_dir is None:
+            self._send_json(handler, HTTPStatus.BAD_REQUEST, {"ok": False, "error": err or "Folder not found."})
+            return
+        if not files:
+            self._send_json(
+                handler,
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": "Folder is empty; nothing to download."},
+            )
+            return
+
+        zip_filename = f"{folder_dir.name}.zip"
+        cd_header = _make_content_disposition("attachment", zip_filename)
+        handler.close_connection = True
+        handler.send_response(HTTPStatus.OK)
+        self._set_security_headers(
+            handler,
+            "application/zip",
+            extra_headers={
+                "Content-Disposition": cd_header,
+                "Transfer-Encoding": "chunked",
+                "Connection": "close",
+            },
+        )
+        handler.end_headers()
+
+        try:
+            handler.connection.settimeout(FILE_STREAM_SOCKET_TIMEOUT_SEC)
+        except OSError:
+            pass
+
+        try:
+            for chunk in _iter_streaming_zip_chunks(files):
+                if not chunk:
+                    continue
+                handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                handler.wfile.write(chunk)
+                handler.wfile.write(b"\r\n")
+            handler.wfile.write(b"0\r\n\r\n")
+            handler.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
 
     def _handle_http_get(self, handler: BaseHTTPRequestHandler) -> None:
         parsed = urllib.parse.urlsplit(handler.path)
@@ -1965,7 +2490,83 @@ class RemoteProducerServer:
             snap["auth_kind"] = principal.kind
             snap["auth_user"] = principal.username
             snap["auth_role"] = principal.role
+            snap["can_download_files"] = bool(principal.can_download_files)
+            snap["file_scope"] = "all" if principal.is_local else "active_project"
             self._send_json(handler, HTTPStatus.OK, snap)
+            return
+
+        if path == "/api/files":
+            if not self._is_same_origin_request(handler):
+                self._send_json(handler, HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin request rejected"})
+                return
+            principal = self._require_file_access(handler, query)
+            if principal is None:
+                return
+            raw_path = (query.get("path") or [""])[0]
+            resolved = self._resolve_authorized_storage_path(
+                handler, principal, raw_path, allow_root_dir=True
+            )
+            if resolved is None:
+                return
+            _target_dir, norm_rel = resolved
+            active_clean = sanitize_project_name(self.config_manager.settings.project_name)
+            ok, err, entries = self.config_manager.list_storage_directory(
+                norm_rel,
+                active_recording_path=self.audio_engine.current_recording_path,
+                allow_missing_active_project=True,
+            )
+            if not ok:
+                code = HTTPStatus.NOT_FOUND if "not found" in err.lower() else HTTPStatus.BAD_REQUEST
+                self._send_json(handler, code, {"ok": False, "error": err})
+                return
+
+            if principal.is_local:
+                root_path = ""
+                breadcrumbs: List[Dict[str, str]] = [{"label": "/storage", "path": ""}]
+                if norm_rel:
+                    acc: List[str] = []
+                    for seg in norm_rel.split("/"):
+                        acc.append(seg)
+                        breadcrumbs.append({"label": seg, "path": "/".join(acc)})
+            else:
+                root_path = active_clean
+                breadcrumbs = []
+                if norm_rel:
+                    acc = []
+                    for seg in norm_rel.split("/"):
+                        acc.append(seg)
+                        breadcrumbs.append({"label": seg, "path": "/".join(acc)})
+
+            if norm_rel == root_path:
+                parent_path: Optional[str] = None
+            elif "/" in norm_rel:
+                parent_path = norm_rel.rsplit("/", 1)[0]
+            else:
+                parent_path = root_path
+
+            self._send_json(
+                handler,
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "scope": "all" if principal.is_local else "active_project",
+                    "root_path": root_path,
+                    "current_path": norm_rel,
+                    "parent_path": parent_path,
+                    "active_project": active_clean,
+                    "breadcrumbs": breadcrumbs,
+                    "storage": self._build_storage_dict(),
+                    "entries": entries,
+                },
+            )
+            return
+
+        if path == "/api/files/download":
+            self._handle_file_download(handler, query, send_body=True)
+            return
+
+        if path == "/api/files/zip":
+            self._handle_folder_zip_download(handler, query)
             return
 
         if path == "/api/projects":
@@ -2127,6 +2728,9 @@ class RemoteProducerServer:
                         username=self.session.session_id,
                         role="guest",
                         session_id=self.session.session_id,
+                        can_download_files=bool(
+                            getattr(self.config_manager.settings, "remote_producer_allow_guest_downloads", False)
+                        ),
                     )
                 else:
                     banned, ban_retry, _rem = self.rate_limiter.record_failure(client_ip)
@@ -2153,6 +2757,7 @@ class RemoteProducerServer:
                 auth_kind=principal.kind if principal is not None else "",
                 auth_user=principal.username if principal is not None else "",
                 auth_role=principal.role if principal is not None else "",
+                can_download_files=bool(principal.can_download_files) if principal is not None else False,
                 prefill_session=prefill_session if not authenticated else "",
                 prefill_token=clean_prefill_token,
                 initial_error=initial_error,
@@ -2244,6 +2849,7 @@ class RemoteProducerServer:
                         "auth_kind": "local",
                         "username": local_user.username,
                         "role": local_user.role,
+                        "can_download_files": local_user.effective_can_download_files,
                         "session_id": self.session.session_id,
                         "auth_token": auth_token,
                     },
@@ -2277,6 +2883,9 @@ class RemoteProducerServer:
                             "auth_kind": "session",
                             "username": self.session.session_id,
                             "role": "guest",
+                            "can_download_files": bool(
+                                getattr(self.config_manager.settings, "remote_producer_allow_guest_downloads", False)
+                            ),
                             "session_id": self.session.session_id,
                             "auth_token": auth_token,
                         },
@@ -2649,6 +3258,8 @@ class RemoteProducerServer:
                     s.remote_producer_send_talent_mic = val
                 if "allow_project_rename" in data:
                     s.remote_producer_allow_project_rename = bool(data["allow_project_rename"])
+                if "allow_guest_downloads" in data:
+                    s.remote_producer_allow_guest_downloads = bool(data["allow_guest_downloads"])
                 if "max_login_attempts" in data:
                     ma = int(data["max_login_attempts"])
                     if not (1 <= ma <= 20):
@@ -2821,7 +3432,57 @@ class RemoteProducerServer:
             uname = str(data.get("username") or "").strip()
             pw = str(data.get("password") or "")
             role = str(data.get("role") or "admin").strip().lower()
-            ok, msg = self.web_user_manager.add_user(uname, pw, role=role)
+            can_dl_raw = data.get("can_download_files")
+            can_dl = None if can_dl_raw is None else bool(can_dl_raw)
+            ok, msg = self.web_user_manager.add_user(
+                uname, pw, role=role, can_download_files=can_dl
+            )
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "users": self.web_user_manager.list_users(),
+                },
+            )
+            return
+
+        if path == "/api/admin/web-users/permissions":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            uname = str(data.get("username") or "").strip()
+            role_raw = data.get("role")
+            new_role: Optional[str] = None
+            if role_raw is not None and str(role_raw).strip() != "":
+                new_role = "admin" if str(role_raw).strip().lower() != "producer" else "producer"
+            can_dl_raw = data.get("can_download_files")
+            can_dl = None if can_dl_raw is None else bool(can_dl_raw)
+
+            existing = self.web_user_manager.get_user(uname)
+            if (
+                existing is not None
+                and existing.role == "admin"
+                and new_role == "producer"
+            ):
+                admin_count = sum(
+                    1 for u in self.web_user_manager.list_users() if u.get("role") == "admin"
+                )
+                if admin_count <= 1:
+                    self._send_json(
+                        handler,
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "Cannot demote the last remaining administrator account."},
+                    )
+                    return
+
+            ok, msg = self.web_user_manager.update_user_permissions(
+                uname,
+                role=new_role,
+                can_download_files=can_dl,
+            )
             self._send_json(
                 handler,
                 HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
@@ -3082,6 +3743,7 @@ class RemoteProducerServer:
         auth_kind: str = "",
         auth_user: str = "",
         auth_role: str = "",
+        can_download_files: bool = False,
         prefill_session: str = "",
         prefill_token: str = "",
         initial_error: str = "",
@@ -3090,6 +3752,7 @@ class RemoteProducerServer:
         session_id = self.session.session_id
         project_name = self.config_manager.settings.project_name or "Session"
         auth_str = "true" if authenticated else "false"
+        can_download_str = "true" if (authenticated and can_download_files) else "false"
         has_local_users_str = "true" if self.web_user_manager.has_users() else "false"
         safe_prefill = html_escape(prefill_token)
         safe_prefill_session = html_escape(prefill_session) if (not authenticated and prefill_session) else ""
@@ -3988,6 +4651,319 @@ input[type="range"].brand-slider {{
   word-break: break-word;
   margin: 0;
 }}
+/* File Explorer Responsive & Sortable Table */
+.files-toolbar {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}}
+.file-breadcrumbs {{
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text-secondary);
+}}
+.crumb-btn {{
+  background: transparent;
+  border: 1px solid transparent;
+  color: #79C0FF;
+  border-radius: 5px;
+  padding: 3px 7px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: "DejaVu Sans Mono", monospace;
+}}
+.crumb-btn:hover {{
+  background: #1B2738;
+  border-color: #388BFD;
+}}
+.crumb-btn.crumb-current {{
+  color: #F0F6FC;
+  cursor: default;
+  background: #21262D;
+  border-color: #30363D;
+}}
+.crumb-sep {{
+  color: #6E7681;
+  user-select: none;
+}}
+.files-filter-row {{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1 1 260px;
+  justify-content: flex-end;
+}}
+.files-search-input {{
+  min-width: 180px;
+  max-width: 300px;
+  flex: 1 1 180px;
+  background: var(--bg-deck);
+  border: 1px solid #30363D;
+  border-radius: 6px;
+  padding: 6px 10px;
+  color: var(--text-primary);
+  font-size: 13px;
+}}
+.files-search-input:focus {{
+  outline: 2px solid var(--brand-color);
+  border-color: transparent;
+}}
+.file-audio-preview {{
+  background: #0D1014;
+  border: 1px solid #388BFD;
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+}}
+.file-audio-preview-top {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}}
+.file-audio-preview audio {{
+  width: 100%;
+  height: 36px;
+}}
+.table-wrapper.files-table-wrapper {{
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(560px, 68vh);
+  container-type: inline-size;
+  border: 1px solid #21262D;
+  border-radius: 8px;
+  background: #0D1014;
+}}
+.table-wrapper.files-table-wrapper:focus-visible {{
+  outline: 2px solid var(--brand-color);
+  outline-offset: 2px;
+}}
+.files-table {{
+  width: 100%;
+  min-inline-size: 620px;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13px;
+  --label-1: "Name";
+  --label-2: "Details";
+  --label-3: "Size";
+  --label-4: "Modified";
+  --label-5: "Actions";
+}}
+.files-table thead {{
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: #161B22;
+}}
+.files-table th,
+.files-table td {{
+  text-align: left;
+  padding: 9px 10px;
+  border-bottom: 1px solid #21262D;
+  vertical-align: middle;
+}}
+.files-table thead th {{
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.7px;
+  white-space: nowrap;
+  border-bottom: 1px solid #30363D;
+}}
+.files-table thead th:has(> button) {{
+  padding: 0;
+}}
+.files-table thead th > button {{
+  width: 100%;
+  min-height: 34px;
+  padding: 8px 10px;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  cursor: pointer;
+  text-align: left;
+}}
+.files-table thead th > button:hover {{
+  color: #F0F6FC;
+  background: #1B2738;
+}}
+.files-table thead th > button:focus-visible {{
+  outline: 2px solid var(--brand-color);
+  outline-offset: -2px;
+}}
+.sort-icon::after {{
+  content: "↕";
+  opacity: 0.4;
+  font-size: 11px;
+}}
+th[aria-sort="ascending"] .sort-icon::after {{
+  content: "▲";
+  opacity: 1;
+  color: #79C0FF;
+}}
+th[aria-sort="descending"] .sort-icon::after {{
+  content: "▼";
+  opacity: 1;
+  color: #79C0FF;
+}}
+.files-table tbody th {{
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: #0D1014;
+  font-weight: 600;
+  color: #F0F6FC;
+  max-width: 340px;
+}}
+.files-table tbody tr:hover td,
+.files-table tbody tr:hover th {{
+  background: #141B24;
+}}
+.file-name-cell {{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}}
+.file-name-text {{
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+}}
+.file-name-btn {{
+  background: transparent;
+  border: none;
+  color: #79C0FF;
+  font: inherit;
+  font-weight: 700;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+}}
+.file-name-btn:hover {{
+  text-decoration: underline;
+}}
+.file-meta-muted {{
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}}
+.file-rec-pill {{
+  background: #3D1114;
+  border: 1px solid #F85149;
+  color: #FFA198;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}}
+.file-link-btn {{
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  text-decoration: none;
+}}
+.files-table tbody tr {{
+  view-transition-name: match-element;
+}}
+@media (prefers-reduced-motion: reduce) {{
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {{
+    animation: none;
+  }}
+}}
+.files-empty-row td {{
+  text-align: center;
+  color: var(--text-muted);
+  padding: 28px 14px;
+}}
+@container (width < 640px) {{
+  .files-table {{
+    min-inline-size: 0;
+  }}
+  .files-table,
+  .files-table thead,
+  .files-table tbody,
+  .files-table tr,
+  .files-table th,
+  .files-table td {{
+    display: block;
+  }}
+  .files-table thead {{
+    display: none;
+  }}
+  .files-table tbody tr {{
+    border: 1px solid #262C36;
+    border-radius: 8px;
+    margin: 10px;
+    overflow: hidden;
+  }}
+  .files-table tbody th {{
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: #161B22;
+    max-width: none;
+  }}
+  .files-table td {{
+    border-bottom: 1px solid #1C2128;
+    padding: 7px 12px;
+  }}
+  .files-table td:last-child {{
+    border-bottom: none;
+  }}
+  .files-table tbody tr:not(.files-empty-row) td:nth-child(2)::before {{
+    content: var(--label-2) ": ";
+    color: var(--text-secondary);
+    font-weight: 700;
+  }}
+  .files-table tbody tr:not(.files-empty-row) td:nth-child(3)::before {{
+    content: var(--label-3) ": ";
+    color: var(--text-secondary);
+    font-weight: 700;
+  }}
+  .files-table tbody tr:not(.files-empty-row) td:nth-child(4)::before {{
+    content: var(--label-4) ": ";
+    color: var(--text-secondary);
+    font-weight: 700;
+  }}
+  .files-table tbody tr:not(.files-empty-row) td:nth-child(5)::before {{
+    content: var(--label-5) ": ";
+    color: var(--text-secondary);
+    font-weight: 700;
+    display: block;
+    margin-bottom: 4px;
+  }}
+}}
+/* Dialog Modal */
 dialog.confirm-dialog {{
   background: #161B22;
   color: #E6EDF3;
@@ -4100,6 +5076,7 @@ dialog.confirm-dialog p {{
       <button type="button" class="tab-btn active" id="nav-tab-console" role="tab" aria-selected="true" aria-controls="panel-console">◉ Studio Console</button>
       <button type="button" class="tab-btn" id="nav-tab-script" role="tab" aria-selected="false" aria-controls="panel-script">▤ Script &amp; Prompter</button>
       <button type="button" class="tab-btn" id="nav-tab-projects" role="tab" aria-selected="false" aria-controls="panel-projects" style="display:none;">◈ Projects</button>
+      <button type="button" class="tab-btn" id="nav-tab-files" role="tab" aria-selected="false" aria-controls="panel-files" style="display:none;">📁 Files</button>
       <button type="button" class="tab-btn" id="nav-tab-settings" role="tab" aria-selected="false" aria-controls="panel-settings" style="display:none;">⚙ Settings</button>
     </nav>
 
@@ -4258,6 +5235,78 @@ dialog.confirm-dialog p {{
           </thead>
           <tbody id="projects-tbody"></tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- STORAGE FILE EXPLORER & DOWNLOADS PANEL -->
+    <div id="panel-files" role="tabpanel" style="display:none;">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">STORAGE FILE EXPLORER &amp; DOWNLOADS</span>
+          <div class="settings-btn-group">
+            <span class="badge" id="files-scope-badge">Scope: --</span>
+            <span class="badge" id="files-storage-badge">Free: --</span>
+            <button type="button" class="btn-subtle" id="btn-files-refresh">↻ Refresh</button>
+            <a class="btn-save-inline file-link-btn" id="btn-files-zip" href="#" download style="display:none;">⬇ Download Folder (.zip)</a>
+          </div>
+        </div>
+
+        <div class="files-toolbar">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn-subtle" id="btn-files-up" disabled>↑ Up</button>
+            <nav aria-label="Folder breadcrumbs" class="file-breadcrumbs" id="file-breadcrumbs"></nav>
+          </div>
+          <div class="files-filter-row">
+            <input type="search" id="files-search-input" class="files-search-input" placeholder="Filter files &amp; folders..." aria-label="Filter files and folders">
+            <span class="badge" id="files-count-badge">0 items</span>
+          </div>
+        </div>
+
+        <div class="file-audio-preview" id="file-audio-preview" aria-label="Audio preview player">
+          <div class="file-audio-preview-top">
+            <span id="file-preview-label" style="font-size:13px; font-weight:700; color:#79C0FF;">Preview</span>
+            <div class="settings-btn-group">
+              <a class="btn-subtle file-link-btn" id="file-preview-download" href="#" download>⬇ Download</a>
+              <button type="button" class="btn-subtle" id="btn-file-preview-close">✕ Close</button>
+            </div>
+          </div>
+          <audio id="file-preview-audio" controls preload="none"></audio>
+        </div>
+
+        <div class="settings-feedback" id="files-feedback" role="status" style="margin-top:0; margin-bottom:10px;"></div>
+        <div id="files-sort-status" role="status" class="visually-hidden"></div>
+
+        <div tabindex="0" role="region" aria-labelledby="files-table-caption" class="table-wrapper files-table-wrapper">
+          <table id="files-table" class="files-table">
+            <caption id="files-table-caption" class="visually-hidden">Storage files and folders</caption>
+            <thead>
+              <tr>
+                <th scope="col" data-type="text" aria-sort="ascending">
+                  <button type="button" commandfor="files-table" command="--sort" aria-description="Sortable">
+                    <span>Name</span><span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="text">
+                  <button type="button" commandfor="files-table" command="--sort" aria-description="Sortable">
+                    <span>Details</span><span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number">
+                  <button type="button" commandfor="files-table" command="--sort" aria-description="Sortable">
+                    <span>Size</span><span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number">
+                  <button type="button" commandfor="files-table" command="--sort" aria-description="Sortable">
+                    <span>Modified</span><span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="files-tbody"></tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -4472,10 +5521,16 @@ dialog.confirm-dialog p {{
                   <span>Send Talent Mic Live to Remote Producer</span>
                 </label>
               </div>
-              <div class="control-row" style="margin-top:0; margin-bottom:12px;">
+              <div class="control-row" style="margin-top:0; margin-bottom:8px;">
                 <label class="switch-label" for="set-allow-project-rename">
                   <input type="checkbox" id="set-allow-project-rename" class="switch-input" role="switch">
                   <span>Allow Guest Producer to Update Project Name</span>
+                </label>
+              </div>
+              <div class="control-row" style="margin-top:0; margin-bottom:12px;">
+                <label class="switch-label" for="set-allow-guest-downloads">
+                  <input type="checkbox" id="set-allow-guest-downloads" class="switch-input" role="switch">
+                  <span>Allow Session Guests to Download Active Project Files</span>
                 </label>
               </div>
               <div class="settings-inline-pair" style="margin-bottom:10px;">
@@ -4554,9 +5609,15 @@ dialog.confirm-dialog p {{
               <div class="settings-field" style="margin-bottom:10px;">
                 <label for="webuser-role">Account Role</label>
                 <select id="webuser-role" class="select-input">
-                  <option value="admin">Admin (Full Remote Settings, Projects &amp; Scripts)</option>
-                  <option value="producer">Producer (Standing Projects &amp; Scripts Only)</option>
+                  <option value="admin">Admin (Full Remote Settings, Projects, Scripts &amp; Downloads)</option>
+                  <option value="producer">Producer (Standing Projects &amp; Scripts)</option>
                 </select>
+              </div>
+              <div class="control-row" style="margin-top:0; margin-bottom:10px;">
+                <label class="switch-label" for="webuser-allow-downloads">
+                  <input type="checkbox" id="webuser-allow-downloads" class="switch-input" role="switch" checked disabled>
+                  <span>Allow File Explorer &amp; Downloads</span>
+                </label>
               </div>
               <div class="settings-field" style="margin-bottom:10px;">
                 <label for="webuser-password">Password (min 6 chars)</label>
@@ -4568,6 +5629,7 @@ dialog.confirm-dialog p {{
               </div>
               <div class="settings-btn-group">
                 <button type="button" class="btn-success" id="btn-webuser-add">+ Add Local Login</button>
+                <button type="button" class="btn-subtle" id="btn-webuser-save-perms">Save Permissions</button>
                 <button type="button" class="btn-subtle" id="btn-webuser-passwd">Update Password</button>
               </div>
               <div class="settings-feedback" id="webusers-feedback" role="status"></div>
@@ -4596,6 +5658,7 @@ dialog.confirm-dialog p {{
   let authKind = {safe_js_auth_kind};
   let authUser = {safe_js_auth_user};
   let authRole = {safe_js_auth_role};
+  let canDownloadFiles = {can_download_str};
   const hasLocalUsers = {has_local_users_str};
   function isAdminUser() {{
     return authKind === "local" && authRole === "admin";
@@ -4680,10 +5743,12 @@ dialog.confirm-dialog p {{
   const navTabConsole = document.getElementById("nav-tab-console");
   const navTabScript = document.getElementById("nav-tab-script");
   const navTabProjects = document.getElementById("nav-tab-projects");
+  const navTabFiles = document.getElementById("nav-tab-files");
   const navTabSettings = document.getElementById("nav-tab-settings");
   const panelConsole = document.getElementById("panel-console");
   const panelScript = document.getElementById("panel-script");
   const panelProjects = document.getElementById("panel-projects");
+  const panelFiles = document.getElementById("panel-files");
   const panelSettings = document.getElementById("panel-settings");
   const scriptProjectSelect = document.getElementById("script-project-select");
   const btnReloadScript = document.getElementById("btn-reload-script");
@@ -4810,14 +5875,19 @@ dialog.confirm-dialog p {{
     if (tabName === "settings" && !isAdminUser()) {{
       tabName = "console";
     }}
+    if (tabName === "files" && !canDownloadFiles) {{
+      tabName = "console";
+    }}
     activeNavTab = tabName;
     const isConsole = tabName === "console";
     const isScript = tabName === "script";
     const isProjects = tabName === "projects";
+    const isFiles = tabName === "files";
     const isSettings = tabName === "settings";
     panelConsole.style.display = isConsole ? "block" : "none";
     panelScript.style.display = isScript ? "block" : "none";
     panelProjects.style.display = isProjects ? "block" : "none";
+    panelFiles.style.display = isFiles ? "block" : "none";
     panelSettings.style.display = isSettings ? "block" : "none";
     navTabConsole.className = isConsole ? "tab-btn active" : "tab-btn";
     navTabConsole.setAttribute("aria-selected", isConsole ? "true" : "false");
@@ -4825,12 +5895,16 @@ dialog.confirm-dialog p {{
     navTabScript.setAttribute("aria-selected", isScript ? "true" : "false");
     navTabProjects.className = isProjects ? "tab-btn active" : "tab-btn";
     navTabProjects.setAttribute("aria-selected", isProjects ? "true" : "false");
+    navTabFiles.className = isFiles ? "tab-btn active" : "tab-btn";
+    navTabFiles.setAttribute("aria-selected", isFiles ? "true" : "false");
     navTabSettings.className = isSettings ? "tab-btn active" : "tab-btn";
     navTabSettings.setAttribute("aria-selected", isSettings ? "true" : "false");
     if (isScript) {{
       loadScriptForProject(editingScriptProject || latestProjectName || "");
     }} else if (isProjects && authKind === "local") {{
       refreshProjectsList();
+    }} else if (isFiles && canDownloadFiles) {{
+      loadFilesDirectory(currentFilesPath);
     }} else if (isSettings && isAdminUser()) {{
       loadAdminSettings(false);
     }}
@@ -4838,6 +5912,7 @@ dialog.confirm-dialog p {{
   navTabConsole.addEventListener("click", function() {{ switchNavTab("console"); }});
   navTabScript.addEventListener("click", function() {{ switchNavTab("script"); }});
   navTabProjects.addEventListener("click", function() {{ switchNavTab("projects"); }});
+  navTabFiles.addEventListener("click", function() {{ switchNavTab("files"); }});
   navTabSettings.addEventListener("click", function() {{ switchNavTab("settings"); }});
 
   function showView(authenticated) {{
@@ -4849,6 +5924,7 @@ dialog.confirm-dialog p {{
       consoleView.style.display = "block";
       btnLogout.style.display = "inline-block";
       navTabProjects.style.display = (authKind === "local") ? "inline-block" : "none";
+      navTabFiles.style.display = canDownloadFiles ? "inline-block" : "none";
       navTabSettings.style.display = isAdminUser() ? "inline-block" : "none";
       if (authKind === "local") {{
         refreshProjectsList();
@@ -4859,12 +5935,15 @@ dialog.confirm-dialog p {{
       authKind = "";
       authUser = "";
       authRole = "";
+      canDownloadFiles = false;
+      closeFileAudioPreview();
       loginView.style.display = "block";
       consoleView.style.display = "none";
       btnLogout.style.display = "none";
       navTabProjects.style.display = "none";
+      navTabFiles.style.display = "none";
       navTabSettings.style.display = "none";
-      if (activeNavTab === "settings" || activeNavTab === "projects") {{
+      if (activeNavTab === "settings" || activeNavTab === "projects" || activeNavTab === "files") {{
         switchNavTab("console");
       }}
       hdrSession.textContent = "Session: Auth Required";
@@ -4924,6 +6003,7 @@ dialog.confirm-dialog p {{
         authKind = data.auth_kind || "session";
         authUser = data.username || "";
         authRole = data.role || "";
+        canDownloadFiles = Boolean(data.can_download_files);
         // Clean token from URL bar for security
         if (window.history && window.history.replaceState) {{
           window.history.replaceState({{}}, document.title, "/");
@@ -5484,8 +6564,24 @@ dialog.confirm-dialog p {{
     refreshMicAndTalkbackUi();
 
     hdrSession.textContent = "Session: " + (msg.session_id || "--");
+    const prevProjectName = latestProjectName;
     latestProjectName = msg.project_name || "Default";
     hdrProject.textContent = "Project: " + latestProjectName;
+    if (authKind === "session" && msg.allow_guest_downloads !== undefined) {{
+      const nextGuestDl = Boolean(msg.allow_guest_downloads);
+      if (nextGuestDl !== canDownloadFiles) {{
+        canDownloadFiles = nextGuestDl;
+        navTabFiles.style.display = canDownloadFiles ? "inline-block" : "none";
+        if (!canDownloadFiles && activeNavTab === "files") {{
+          closeFileAudioPreview();
+          switchNavTab("console");
+        }}
+      }}
+      if (canDownloadFiles && activeNavTab === "files" && prevProjectName && prevProjectName !== latestProjectName) {{
+        currentFilesPath = latestProjectName;
+        loadFilesDirectory(currentFilesPath);
+      }}
+    }}
     latestAllowProjectRename = Boolean(msg.allow_project_rename);
     btnEditProject.style.display = latestAllowProjectRename ? "inline-block" : "none";
     btnEditProject.disabled = latestIsRecording || latestIsRecordPaused;
@@ -5925,6 +7021,18 @@ dialog.confirm-dialog p {{
       }});
       wrap.appendChild(btnEdit);
 
+      if (canDownloadFiles) {{
+        const btnFiles = document.createElement("button");
+        btnFiles.type = "button";
+        btnFiles.className = "btn-subtle";
+        btnFiles.textContent = "📁 Files";
+        btnFiles.addEventListener("click", function() {{
+          currentFilesPath = proj.project_name;
+          switchNavTab("files");
+        }});
+        wrap.appendChild(btnFiles);
+      }}
+
       if (!proj.is_active_project) {{
         const btnAct = document.createElement("button");
         btnAct.type = "button";
@@ -6007,6 +7115,393 @@ dialog.confirm-dialog p {{
   btnRefreshProjects.addEventListener("click", refreshProjectsList);
 
   // ------------------------------------------------------------------
+  // Storage File Explorer & Permission-Gated Downloads
+  // ------------------------------------------------------------------
+  let currentFilesPath = "";
+  let filesParentPath = null;
+  let filesRootPath = "";
+  let filesEntriesCache = [];
+  let filesSortCol = 0;
+  let filesSortDir = "ascending";
+
+  const filesScopeBadge = document.getElementById("files-scope-badge");
+  const filesStorageBadge = document.getElementById("files-storage-badge");
+  const btnFilesRefresh = document.getElementById("btn-files-refresh");
+  const btnFilesZip = document.getElementById("btn-files-zip");
+  const btnFilesUp = document.getElementById("btn-files-up");
+  const fileBreadcrumbs = document.getElementById("file-breadcrumbs");
+  const filesSearchInput = document.getElementById("files-search-input");
+  const filesCountBadge = document.getElementById("files-count-badge");
+  const filesFeedback = document.getElementById("files-feedback");
+  const filesSortStatus = document.getElementById("files-sort-status");
+  const filesTable = document.getElementById("files-table");
+  const filesTbody = document.getElementById("files-tbody");
+  const fileAudioPreview = document.getElementById("file-audio-preview");
+  const filePreviewLabel = document.getElementById("file-preview-label");
+  const filePreviewAudio = document.getElementById("file-preview-audio");
+  const filePreviewDownload = document.getElementById("file-preview-download");
+  const btnFilePreviewClose = document.getElementById("btn-file-preview-close");
+
+  const fileCollator = new Intl.Collator(undefined, {{ numeric: true, sensitivity: "base" }});
+
+  function closeFileAudioPreview() {{
+    if (!fileAudioPreview || !filePreviewAudio) return;
+    try {{
+      filePreviewAudio.pause();
+      filePreviewAudio.removeAttribute("src");
+      filePreviewAudio.load();
+    }} catch (_e) {{}}
+    fileAudioPreview.style.display = "none";
+  }}
+
+  function openFileAudioPreview(entry) {{
+    if (!entry || !entry.is_audio) return;
+    const dlUrl = "/api/files/download?path=" + encodeURIComponent(entry.rel_path);
+    const streamUrl = dlUrl + "&inline=1";
+    const metaParts = [];
+    if (entry.formatted_duration) metaParts.push(entry.formatted_duration);
+    if (entry.bit_depth && entry.sample_rate) {{
+      metaParts.push(entry.bit_depth + "-bit / " + Number(entry.sample_rate).toLocaleString() + " Hz");
+    }}
+    filePreviewLabel.textContent = "▶ " + entry.name + (metaParts.length ? "  (" + metaParts.join(" • ") + ")" : "");
+    filePreviewDownload.href = dlUrl;
+    filePreviewAudio.src = streamUrl;
+    fileAudioPreview.style.display = "flex";
+    const playPromise = filePreviewAudio.play();
+    if (playPromise && typeof playPromise.catch === "function") {{
+      playPromise.catch(function() {{}});
+    }}
+  }}
+
+  if (btnFilePreviewClose) {{
+    btnFilePreviewClose.addEventListener("click", closeFileAudioPreview);
+  }}
+
+  function getFileRowDetailsText(entry) {{
+    if (entry.is_dir) {{
+      const total = Number(entry.file_count || 0);
+      const recs = Number(entry.recording_count || 0);
+      const tag = entry.is_active_project ? "Active • " : "";
+      if (recs > 0 && recs !== total) {{
+        return tag + total + " file" + (total === 1 ? "" : "s") + " (" + recs + " WAV)";
+      }}
+      return tag + total + " file" + (total === 1 ? "" : "s");
+    }}
+    const parts = [];
+    if (entry.formatted_duration) parts.push(entry.formatted_duration);
+    if (entry.bit_depth && entry.sample_rate) {{
+      const chLbl = entry.channels >= 2 ? "Stereo" : (entry.channels === 1 ? "Mono" : "");
+      parts.push(entry.bit_depth + "-bit " + (entry.sample_rate / 1000).toFixed(entry.sample_rate % 1000 === 0 ? 0 : 1) + "kHz" + (chLbl ? " " + chLbl : ""));
+    }} else if (entry.extension) {{
+      parts.push(entry.extension.replace(".", "").toUpperCase());
+    }} else {{
+      parts.push("File");
+    }}
+    return parts.join(" • ");
+  }}
+
+  function sortFilesRows(rows, colIndex, dataType, direction) {{
+    const factor = direction === "ascending" ? 1 : -1;
+    const keyed = rows.map(function(row) {{
+      const cell = row.cells[colIndex];
+      const raw = (cell && cell.dataset && cell.dataset.value !== undefined)
+        ? cell.dataset.value
+        : (cell ? cell.textContent.trim() : "");
+      return {{
+        row: row,
+        isDir: row.dataset.isDir === "1",
+        val: dataType === "number" ? (Number(raw) || 0) : String(raw)
+      }};
+    }});
+    keyed.sort(function(a, b) {{
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      if (dataType === "number") {{
+        return factor * (a.val - b.val);
+      }}
+      return factor * fileCollator.compare(a.val, b.val);
+    }});
+    return keyed.map(function(item) {{ return item.row; }});
+  }}
+
+  function applyFilesReorder(orderedRows) {{
+    function doMove() {{
+      orderedRows.forEach(function(row) {{
+        if (typeof filesTbody.moveBefore === "function") {{
+          filesTbody.moveBefore(row, null);
+        }} else {{
+          filesTbody.appendChild(row);
+        }}
+      }});
+    }}
+    if (filesTable && typeof filesTable.startViewTransition === "function") {{
+      try {{
+        filesTable.startViewTransition(doMove);
+        return;
+      }} catch (_e) {{}}
+    }}
+    doMove();
+  }}
+
+  function sortFilesTableByButton(button) {{
+    const th = button.closest("th");
+    if (!th) return;
+    const direction = th.getAttribute("aria-sort") === "ascending" ? "descending" : "ascending";
+    Array.from(filesTable.tHead.rows[0].cells).forEach(function(hdr) {{
+      hdr.removeAttribute("aria-sort");
+    }});
+    th.setAttribute("aria-sort", direction);
+    filesSortCol = th.cellIndex;
+    filesSortDir = direction;
+    const dataRows = Array.from(filesTbody.rows).filter(function(r) {{
+      return !r.classList.contains("files-empty-row");
+    }});
+    if (dataRows.length === 0) return;
+    const ordered = sortFilesRows(dataRows, th.cellIndex, th.dataset.type || "text", direction);
+    applyFilesReorder(ordered);
+    if (filesSortStatus) {{
+      filesSortStatus.textContent = "Sorted by " + button.textContent.trim() + ", " + direction + ", " + ordered.length + " rows";
+    }}
+  }}
+
+  if (filesTable) {{
+    filesTable.addEventListener("command", function(ev) {{
+      if (ev.command === "--sort" && ev.source) {{
+        sortFilesTableByButton(ev.source);
+      }}
+    }});
+    if (!("commandForElement" in HTMLButtonElement.prototype)) {{
+      filesTable.tHead.querySelectorAll('button[command="--sort"]').forEach(function(btn) {{
+        btn.addEventListener("click", function() {{ sortFilesTableByButton(btn); }});
+      }});
+    }}
+  }}
+
+  function renderFileBreadcrumbs(crumbs) {{
+    fileBreadcrumbs.innerHTML = "";
+    const list = Array.isArray(crumbs) ? crumbs : [];
+    list.forEach(function(crumb, idx) {{
+      if (idx > 0) {{
+        const sep = document.createElement("span");
+        sep.className = "crumb-sep";
+        sep.textContent = "/";
+        fileBreadcrumbs.appendChild(sep);
+      }}
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isLast = idx === list.length - 1;
+      btn.className = "crumb-btn" + (isLast ? " crumb-current" : "");
+      btn.textContent = crumb.label;
+      if (isLast) {{
+        btn.setAttribute("aria-current", "location");
+      }} else {{
+        btn.addEventListener("click", function() {{
+          loadFilesDirectory(crumb.path);
+        }});
+      }}
+      fileBreadcrumbs.appendChild(btn);
+    }});
+  }}
+
+  function renderFilesRows() {{
+    const filterQ = (filesSearchInput.value || "").trim().toLowerCase();
+    const filtered = filesEntriesCache.filter(function(entry) {{
+      if (!filterQ) return true;
+      return String(entry.name || "").toLowerCase().includes(filterQ);
+    }});
+
+    filesTbody.innerHTML = "";
+    filesCountBadge.textContent = filtered.length + " item" + (filtered.length === 1 ? "" : "s");
+
+    if (filtered.length === 0) {{
+      const tr = document.createElement("tr");
+      tr.className = "files-empty-row";
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.textContent = filterQ ? "No matching files or folders." : "This folder is empty.";
+      tr.appendChild(td);
+      filesTbody.appendChild(tr);
+      return;
+    }}
+
+    filtered.forEach(function(entry) {{
+      const tr = document.createElement("tr");
+      tr.dataset.isDir = entry.is_dir ? "1" : "0";
+
+      const thName = document.createElement("th");
+      thName.scope = "row";
+      thName.dataset.value = entry.name || "";
+      const nameWrap = document.createElement("div");
+      nameWrap.className = "file-name-cell";
+      const iconSpan = document.createElement("span");
+      iconSpan.setAttribute("aria-hidden", "true");
+      iconSpan.textContent = entry.is_dir ? "📁" : (entry.is_audio ? "🎵" : "📄");
+      nameWrap.appendChild(iconSpan);
+
+      if (entry.is_dir) {{
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "file-name-btn";
+        openBtn.textContent = entry.name;
+        openBtn.title = "Open folder " + entry.name;
+        openBtn.addEventListener("click", function() {{
+          loadFilesDirectory(entry.rel_path);
+        }});
+        nameWrap.appendChild(openBtn);
+        if (entry.is_active_project) {{
+          const actBadge = document.createElement("span");
+          actBadge.className = "badge badge-conn-ok";
+          actBadge.style.padding = "1px 6px";
+          actBadge.style.fontSize = "10px";
+          actBadge.textContent = "ACTIVE";
+          nameWrap.appendChild(actBadge);
+        }}
+      }} else {{
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "file-name-text";
+        nameSpan.textContent = entry.name;
+        nameSpan.title = entry.name;
+        nameWrap.appendChild(nameSpan);
+        if (entry.is_recording_active) {{
+          const recPill = document.createElement("span");
+          recPill.className = "file-rec-pill";
+          recPill.textContent = "● REC";
+          nameWrap.appendChild(recPill);
+        }}
+      }}
+      thName.appendChild(nameWrap);
+      tr.appendChild(thName);
+
+      const detailsTxt = getFileRowDetailsText(entry);
+      const tdDetails = document.createElement("td");
+      tdDetails.className = "file-meta-muted";
+      tdDetails.dataset.value = detailsTxt;
+      tdDetails.textContent = detailsTxt;
+      tr.appendChild(tdDetails);
+
+      const tdSize = document.createElement("td");
+      tdSize.className = "file-meta-muted";
+      tdSize.dataset.value = String(entry.size_bytes || 0);
+      tdSize.textContent = entry.formatted_size || "0 B";
+      tr.appendChild(tdSize);
+
+      const tdMod = document.createElement("td");
+      tdMod.className = "file-meta-muted";
+      tdMod.dataset.value = String(entry.modified_time || 0);
+      tdMod.textContent = entry.formatted_modified || "--";
+      tr.appendChild(tdMod);
+
+      const tdAct = document.createElement("td");
+      const actWrap = document.createElement("div");
+      actWrap.className = "proj-actions";
+      if (entry.is_dir) {{
+        const btnOpen = document.createElement("button");
+        btnOpen.type = "button";
+        btnOpen.className = "btn-subtle";
+        btnOpen.textContent = "Open";
+        btnOpen.addEventListener("click", function() {{
+          loadFilesDirectory(entry.rel_path);
+        }});
+        actWrap.appendChild(btnOpen);
+        if (Number(entry.file_count || 0) > 0) {{
+          const zipA = document.createElement("a");
+          zipA.className = "btn-subtle file-link-btn";
+          zipA.href = "/api/files/zip?path=" + encodeURIComponent(entry.rel_path);
+          zipA.setAttribute("download", entry.name + ".zip");
+          zipA.textContent = "⬇ ZIP";
+          actWrap.appendChild(zipA);
+        }}
+      }} else {{
+        if (entry.is_audio) {{
+          const prevBtn = document.createElement("button");
+          prevBtn.type = "button";
+          prevBtn.className = "btn-subtle";
+          prevBtn.textContent = "▶ Preview";
+          prevBtn.addEventListener("click", function() {{
+            openFileAudioPreview(entry);
+          }});
+          actWrap.appendChild(prevBtn);
+        }}
+        const dlA = document.createElement("a");
+        dlA.className = "btn-subtle file-link-btn";
+        dlA.href = "/api/files/download?path=" + encodeURIComponent(entry.rel_path);
+        dlA.setAttribute("download", entry.name);
+        dlA.textContent = "⬇ Download";
+        actWrap.appendChild(dlA);
+      }}
+      tdAct.appendChild(actWrap);
+      tr.appendChild(tdAct);
+      filesTbody.appendChild(tr);
+    }});
+
+    const activeTh = filesTable.tHead.rows[0].cells[filesSortCol];
+    if (activeTh && activeTh.dataset && activeTh.dataset.type) {{
+      const rowsNow = Array.from(filesTbody.rows);
+      const ordered = sortFilesRows(rowsNow, filesSortCol, activeTh.dataset.type, filesSortDir);
+      ordered.forEach(function(r) {{ filesTbody.appendChild(r); }});
+    }}
+  }}
+
+  async function loadFilesDirectory(targetPath) {{
+    if (!canDownloadFiles) return;
+    setSettingsFeedback(filesFeedback, "", false);
+    const reqPath = (targetPath !== undefined && targetPath !== null) ? String(targetPath) : "";
+    try {{
+      const url = "/api/files?path=" + encodeURIComponent(reqPath);
+      const resp = await fetch(url, {{ cache: "no-store" }});
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {{
+        setSettingsFeedback(filesFeedback, data.error || "Could not load folder contents.", true);
+        if (resp.status === 403 && authKind === "session") {{
+          canDownloadFiles = false;
+          navTabFiles.style.display = "none";
+          switchNavTab("console");
+        }}
+        return;
+      }}
+      currentFilesPath = data.current_path || "";
+      filesParentPath = (data.parent_path === undefined) ? null : data.parent_path;
+      filesRootPath = data.root_path || "";
+      filesEntriesCache = Array.isArray(data.entries) ? data.entries : [];
+
+      filesScopeBadge.textContent = data.scope === "all"
+        ? "Scope: All Projects"
+        : ("Scope: " + (data.active_project || "Active Project") + " Only");
+      if (data.storage && data.storage.available) {{
+        filesStorageBadge.textContent = "Free: " + data.storage.formatted_free + " / " + data.storage.formatted_total;
+      }} else {{
+        filesStorageBadge.textContent = "Free: --";
+      }}
+
+      btnFilesUp.disabled = (filesParentPath === null);
+      renderFileBreadcrumbs(data.breadcrumbs || []);
+
+      const hasFilesHere = filesEntriesCache.some(function(e) {{
+        return (!e.is_dir) || Number(e.file_count || 0) > 0;
+      }});
+      if (currentFilesPath && hasFilesHere) {{
+        btnFilesZip.href = "/api/files/zip?path=" + encodeURIComponent(currentFilesPath);
+        const zipLabel = currentFilesPath.split("/").pop() || "folder";
+        btnFilesZip.setAttribute("download", zipLabel + ".zip");
+        btnFilesZip.style.display = "inline-flex";
+      }} else {{
+        btnFilesZip.style.display = "none";
+      }}
+
+      renderFilesRows();
+    }} catch (_e) {{
+      setSettingsFeedback(filesFeedback, "Network error loading files.", true);
+    }}
+  }}
+
+  btnFilesRefresh.addEventListener("click", function() {{ loadFilesDirectory(currentFilesPath); }});
+  btnFilesUp.addEventListener("click", function() {{
+    if (filesParentPath !== null) {{
+      loadFilesDirectory(filesParentPath);
+    }}
+  }});
+  filesSearchInput.addEventListener("input", renderFilesRows);
+
+  // ------------------------------------------------------------------
   // Admin Remote Settings Menus
   // ------------------------------------------------------------------
   let adminSettingsCache = null;
@@ -6080,6 +7575,7 @@ dialog.confirm-dialog p {{
   const btnCopySessionUrl = document.getElementById("btn-copy-session-url");
   const setSendTalentMic = document.getElementById("set-send-talent-mic");
   const setAllowProjectRename = document.getElementById("set-allow-project-rename");
+  const setAllowGuestDownloads = document.getElementById("set-allow-guest-downloads");
   const setMaxFails = document.getElementById("set-max-fails");
   const setBanMinutes = document.getElementById("set-ban-minutes");
   const setTrustedProxies = document.getElementById("set-trusted-proxies");
@@ -6100,11 +7596,26 @@ dialog.confirm-dialog p {{
   const btnWebUserRemove = document.getElementById("btn-webuser-remove");
   const webUserUsernameInput = document.getElementById("webuser-username");
   const webUserRoleSelect = document.getElementById("webuser-role");
+  const webUserAllowDownloads = document.getElementById("webuser-allow-downloads");
   const webUserPasswordInput = document.getElementById("webuser-password");
   const webUserPasswordConfirmInput = document.getElementById("webuser-password-confirm");
   const btnWebUserAdd = document.getElementById("btn-webuser-add");
+  const btnWebUserSavePerms = document.getElementById("btn-webuser-save-perms");
   const btnWebUserPasswd = document.getElementById("btn-webuser-passwd");
   const webUsersFeedback = document.getElementById("webusers-feedback");
+
+  function syncWebUserDownloadCheckbox() {{
+    if (!webUserRoleSelect || !webUserAllowDownloads) return;
+    if (webUserRoleSelect.value === "admin") {{
+      webUserAllowDownloads.checked = true;
+      webUserAllowDownloads.disabled = true;
+    }} else {{
+      webUserAllowDownloads.disabled = false;
+    }}
+  }}
+  if (webUserRoleSelect) {{
+    webUserRoleSelect.addEventListener("change", syncWebUserDownloadCheckbox);
+  }}
 
   // Native accessible confirmation modal
   const confirmDialog = document.getElementById("confirm-dialog");
@@ -6365,19 +7876,34 @@ dialog.confirm-dialog p {{
     list.forEach(function(acct) {{
       const uname = acct.username || "";
       const role = acct.role || "admin";
+      const canDl = role === "admin" || Boolean(acct.can_download_files);
       const li = document.createElement("li");
       li.className = "user-list-item" + (uname === selectedWebUser ? " selected" : "");
       const nameSpan = document.createElement("span");
       nameSpan.textContent = uname + (uname === authUser ? " (You)" : "");
+      const badgesWrap = document.createElement("span");
+      badgesWrap.style.display = "inline-flex";
+      badgesWrap.style.gap = "6px";
+      const dlBadge = document.createElement("span");
+      dlBadge.className = canDl ? "badge badge-conn-ok" : "badge";
+      dlBadge.style.padding = "2px 7px";
+      dlBadge.style.fontSize = "10px";
+      dlBadge.textContent = canDl ? "FILES" : "NO FILES";
       const roleBadge = document.createElement("span");
       roleBadge.className = "badge";
+      roleBadge.style.padding = "2px 7px";
+      roleBadge.style.fontSize = "10px";
       roleBadge.textContent = role.toUpperCase();
+      badgesWrap.appendChild(dlBadge);
+      badgesWrap.appendChild(roleBadge);
       li.appendChild(nameSpan);
-      li.appendChild(roleBadge);
+      li.appendChild(badgesWrap);
       li.addEventListener("click", function() {{
         selectedWebUser = uname;
         webUserUsernameInput.value = uname;
         webUserRoleSelect.value = role === "producer" ? "producer" : "admin";
+        webUserAllowDownloads.checked = canDl;
+        syncWebUserDownloadCheckbox();
         renderWebUsersList(list);
       }});
       webUsersList.appendChild(li);
@@ -6413,6 +7939,9 @@ dialog.confirm-dialog p {{
     adminQrImg.src = "/api/qr.svg?v=" + encodeURIComponent(rp.session_id || String(Date.now()));
     setSendTalentMic.checked = Boolean(rp.send_talent_mic);
     setAllowProjectRename.checked = Boolean(rp.allow_project_rename);
+    if (setAllowGuestDownloads) {{
+      setAllowGuestDownloads.checked = Boolean(rp.allow_guest_downloads);
+    }}
     setMaxFails.value = String(rp.max_login_attempts || 5);
     setBanMinutes.value = String(Math.max(1, Math.round((Number(rp.ban_duration_sec) || 900) / 60)));
     setTrustedProxies.value = rp.trusted_proxies || "";
@@ -6673,6 +8202,7 @@ dialog.confirm-dialog p {{
       const payload = {{
         send_talent_mic: Boolean(setSendTalentMic.checked),
         allow_project_rename: Boolean(setAllowProjectRename.checked),
+        allow_guest_downloads: Boolean(setAllowGuestDownloads && setAllowGuestDownloads.checked),
         max_login_attempts: Number(setMaxFails.value),
         ban_minutes: Number(setBanMinutes.value),
         trusted_proxies: setTrustedProxies.value,
@@ -6749,7 +8279,10 @@ dialog.confirm-dialog p {{
       return;
     }}
     const payload = {{ username: uname, password: pw }};
-    if (includeRole) payload.role = webUserRoleSelect.value || "admin";
+    if (includeRole) {{
+      payload.role = webUserRoleSelect.value || "admin";
+      payload.can_download_files = payload.role === "admin" ? true : Boolean(webUserAllowDownloads && webUserAllowDownloads.checked);
+    }}
     try {{
       const r = await fetch(endpoint, {{
         method: "POST",
@@ -6769,6 +8302,41 @@ dialog.confirm-dialog p {{
   }}
   btnWebUserAdd.addEventListener("click", function() {{ submitWebUserAction("/api/admin/web-users/add", true); }});
   btnWebUserPasswd.addEventListener("click", function() {{ submitWebUserAction("/api/admin/web-users/password", false); }});
+  if (btnWebUserSavePerms) {{
+    btnWebUserSavePerms.addEventListener("click", async function() {{
+      const uname = selectedWebUser || (webUserUsernameInput.value || "").trim();
+      if (!uname) {{
+        setSettingsFeedback(webUsersFeedback, "Select a local account first.", true);
+        return;
+      }}
+      const nextRole = webUserRoleSelect.value || "admin";
+      const nextDl = nextRole === "admin" ? true : Boolean(webUserAllowDownloads && webUserAllowDownloads.checked);
+      try {{
+        const r = await fetch("/api/admin/web-users/permissions", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{
+            username: uname,
+            role: nextRole,
+            can_download_files: nextDl
+          }})
+        }});
+        const d = await r.json();
+        setSettingsFeedback(webUsersFeedback, d.ok ? ("✓ " + d.message) : (d.error || "Could not update permissions."), !d.ok);
+        if (d.ok) {{
+          renderWebUsersList(d.users || []);
+          if (uname.toLowerCase() === (authUser || "").toLowerCase()) {{
+            authRole = nextRole;
+            canDownloadFiles = nextDl;
+            navTabFiles.style.display = canDownloadFiles ? "inline-block" : "none";
+            navTabSettings.style.display = isAdminUser() ? "inline-block" : "none";
+          }}
+        }}
+      }} catch (_e) {{
+        setSettingsFeedback(webUsersFeedback, "Network error updating account permissions.", true);
+      }}
+    }});
+  }}
   btnWebUserRemove.addEventListener("click", async function() {{
     const uname = selectedWebUser || (webUserUsernameInput.value || "").trim();
     if (!uname) {{

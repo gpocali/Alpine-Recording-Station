@@ -14,7 +14,7 @@ import subprocess
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -257,6 +257,7 @@ class RecorderSettings:
     remote_producer_port: int = 8443
     remote_producer_send_talent_mic: bool = True
     remote_producer_allow_project_rename: bool = False
+    remote_producer_allow_guest_downloads: bool = False
     remote_producer_max_login_attempts: int = 5
     remote_producer_lockout_window_sec: int = 300
     remote_producer_ban_duration_sec: int = 900
@@ -1800,4 +1801,274 @@ class ConfigManager:
             except OSError:
                 pass
             return (False, f"Could not save script: {exc}", None, 0.0)
+
+    # -------------------------------------------------------------------------
+    # Safe Web UI File Explorer Browsing & ZIP Collection Helpers
+    # -------------------------------------------------------------------------
+    _EXPLORER_AUDIO_EXTS: frozenset[str] = frozenset({
+        ".wav",
+        ".mp3",
+        ".ogg",
+        ".flac",
+        ".m4a",
+        ".aac",
+        ".opus",
+        ".webm",
+    })
+
+    def resolve_safe_storage_path(
+        self, rel_path: str = ""
+    ) -> Tuple[Optional[Path], str, str]:
+        """Resolve a user-supplied POSIX-style relative path safely inside /storage.
+
+        Rejects backslashes, control characters, traversal segments, dot-prefixed
+        hidden/temp entries, protected system directories, and symlinks.
+        Returns ``(resolved_path, normalized_rel_posix, error_message)``.
+        """
+        raw = str(rel_path or "")
+        if "\\" in raw or "\x00" in raw or any(ord(ch) < 32 for ch in raw):
+            return (None, "", "Invalid characters in path.")
+
+        trimmed = raw.strip("/")
+        if not trimmed:
+            try:
+                storage_resolved = self.storage_dir.resolve()
+                return (storage_resolved, "", "")
+            except OSError as exc:
+                return (None, "", f"Could not resolve storage directory: {exc}")
+
+        parts = trimmed.split("/")
+        for seg in parts:
+            if not seg or seg in (".", "..") or seg.startswith("."):
+                return (None, "", "Invalid or restricted path segment.")
+
+        if self.is_protected_storage_name(parts[0]):
+            return (None, "", f"Directory '{parts[0]}' is protected and cannot be accessed.")
+
+        try:
+            storage_resolved = self.storage_dir.resolve()
+        except OSError as exc:
+            return (None, "", f"Could not resolve storage directory: {exc}")
+
+        cur = self.storage_dir
+        for seg in parts:
+            cur = cur / seg
+            try:
+                if cur.is_symlink():
+                    return (None, "", "Symlinks cannot be accessed.")
+            except OSError:
+                return (None, "", "Could not inspect path.")
+
+        try:
+            candidate_resolved = cur.resolve()
+            if candidate_resolved != storage_resolved:
+                candidate_resolved.relative_to(storage_resolved)
+        except Exception:
+            return (None, "", "Path must remain inside /storage.")
+
+        return (candidate_resolved, "/".join(parts), "")
+
+    @staticmethod
+    def _format_mtime_local(ts: float) -> str:
+        try:
+            dt = datetime.datetime.fromtimestamp(float(ts)).astimezone()
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _format_duration_compact(duration_seconds: float) -> str:
+        total_sec = int(round(max(0.0, float(duration_seconds))))
+        mins, secs = divmod(total_sec, 60)
+        hrs, mins = divmod(mins, 60)
+        if hrs > 0:
+            return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+        return f"{mins:02d}:{secs:02d}"
+
+    def list_storage_directory(
+        self,
+        rel_path: str = "",
+        *,
+        active_recording_path: Optional[Path] = None,
+        allow_missing_active_project: bool = False,
+    ) -> Tuple[bool, str, List[Dict[str, Any]]]:
+        """List non-hidden, non-protected entries inside a /storage directory."""
+        target_dir, norm_rel, err = self.resolve_safe_storage_path(rel_path)
+        if target_dir is None:
+            return (False, err, [])
+
+        active_clean = sanitize_project_name(self.settings.project_name)
+        if not target_dir.exists():
+            if allow_missing_active_project and norm_rel == active_clean:
+                return (True, "", [])
+            return (False, "Folder not found.", [])
+
+        if not target_dir.is_dir():
+            return (False, "Target is not a directory.", [])
+
+        active_rec_resolved: Optional[Path] = None
+        if active_recording_path is not None:
+            try:
+                active_rec_resolved = Path(active_recording_path).resolve()
+            except OSError:
+                active_rec_resolved = None
+
+        dirs_out: List[Dict[str, Any]] = []
+        files_out: List[Dict[str, Any]] = []
+
+        try:
+            with os.scandir(target_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name or name.startswith("."):
+                        continue
+                    if not norm_rel and self.is_protected_storage_name(name):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        child_rel = f"{norm_rel}/{name}" if norm_rel else name
+                        if entry.is_dir(follow_symlinks=False):
+                            dir_path = Path(entry.path)
+                            file_count = 0
+                            rec_count = 0
+                            total_bytes = 0
+                            latest_mtime = 0.0
+                            try:
+                                latest_mtime = float(entry.stat(follow_symlinks=False).st_mtime)
+                            except OSError:
+                                pass
+
+                            stack: List[Path] = [dir_path]
+                            while stack:
+                                curr = stack.pop()
+                                try:
+                                    with os.scandir(curr) as sub_it:
+                                        for sub in sub_it:
+                                            sname = sub.name
+                                            if not sname or sname.startswith("."):
+                                                continue
+                                            try:
+                                                if sub.is_symlink():
+                                                    continue
+                                                if sub.is_dir(follow_symlinks=False):
+                                                    stack.append(Path(sub.path))
+                                                elif sub.is_file(follow_symlinks=False):
+                                                    sst = sub.stat(follow_symlinks=False)
+                                                    file_count += 1
+                                                    total_bytes += max(0, int(sst.st_size))
+                                                    if sst.st_mtime > latest_mtime:
+                                                        latest_mtime = float(sst.st_mtime)
+                                                    if sname.lower().endswith(".wav"):
+                                                        rec_count += 1
+                                            except OSError:
+                                                continue
+                                except OSError:
+                                    continue
+
+                            is_active = (not norm_rel) and (name == active_clean)
+                            dirs_out.append(
+                                {
+                                    "name": name,
+                                    "rel_path": child_rel,
+                                    "is_dir": True,
+                                    "size_bytes": total_bytes,
+                                    "formatted_size": format_storage_bytes(total_bytes),
+                                    "modified_time": latest_mtime,
+                                    "formatted_modified": self._format_mtime_local(latest_mtime),
+                                    "file_count": file_count,
+                                    "recording_count": rec_count,
+                                    "is_active_project": is_active,
+                                }
+                            )
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            size_bytes = max(0, int(st.st_size))
+                            mtime = float(st.st_mtime)
+                            ext = Path(name).suffix.lower()
+                            duration = 0.0
+                            sr = 0
+                            ch = 0
+                            bits = 0
+                            if ext == ".wav":
+                                duration, sr, ch, bits = self._probe_wav_header(
+                                    Path(entry.path), size_bytes
+                                )
+                            is_rec_active = False
+                            if active_rec_resolved is not None:
+                                try:
+                                    is_rec_active = Path(entry.path).resolve() == active_rec_resolved
+                                except OSError:
+                                    is_rec_active = False
+                            files_out.append(
+                                {
+                                    "name": name,
+                                    "rel_path": child_rel,
+                                    "is_dir": False,
+                                    "size_bytes": size_bytes,
+                                    "formatted_size": format_storage_bytes(size_bytes),
+                                    "modified_time": mtime,
+                                    "formatted_modified": self._format_mtime_local(mtime),
+                                    "extension": ext,
+                                    "is_audio": ext in self._EXPLORER_AUDIO_EXTS,
+                                    "duration_seconds": round(float(duration), 2),
+                                    "formatted_duration": (
+                                        self._format_duration_compact(duration) if duration > 0 else ""
+                                    ),
+                                    "sample_rate": int(sr),
+                                    "channels": int(ch),
+                                    "bit_depth": int(bits),
+                                    "is_recording_active": is_rec_active,
+                                }
+                            )
+                    except OSError:
+                        continue
+        except OSError as exc:
+            return (False, f"Could not list directory: {exc}", [])
+
+        dirs_out.sort(key=lambda d: (not bool(d["is_active_project"]), str(d["name"]).lower()))
+        files_out.sort(key=lambda f: -float(f["modified_time"]))
+        return (True, "", dirs_out + files_out)
+
+    def collect_safe_files_for_zip(
+        self, rel_path: str
+    ) -> Tuple[bool, str, Optional[Path], List[Tuple[Path, str]]]:
+        """Collect all non-hidden, non-symlink files inside a /storage folder for ZIP streaming."""
+        target_dir, norm_rel, err = self.resolve_safe_storage_path(rel_path)
+        if target_dir is None:
+            return (False, err, None, [])
+        if not norm_rel:
+            return (False, "Specify a project folder to download as ZIP.", None, [])
+        if not target_dir.exists() or not target_dir.is_dir():
+            return (False, "Folder not found.", None, [])
+
+        root_name = target_dir.name
+        collected: List[Tuple[Path, str]] = []
+        stack: List[Tuple[Path, str]] = [(target_dir, "")]
+        while stack:
+            curr_dir, sub_prefix = stack.pop()
+            try:
+                with os.scandir(curr_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        if not name or name.startswith("."):
+                            continue
+                        if not sub_prefix and self.is_protected_storage_name(name):
+                            continue
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            rel_sub = f"{sub_prefix}/{name}" if sub_prefix else name
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append((Path(entry.path), rel_sub))
+                            elif entry.is_file(follow_symlinks=False):
+                                arcname = f"{root_name}/{rel_sub}"
+                                collected.append((Path(entry.path), arcname))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+        collected.sort(key=lambda pair: pair[1].lower())
+        return (True, "", target_dir, collected)
 

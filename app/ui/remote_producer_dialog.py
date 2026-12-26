@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -325,6 +326,19 @@ class RemoteProducerDialog(QDialog):
         self.chk_allow_project_rename.toggled.connect(self._on_toggle_allow_project_rename)
         p_layout.addWidget(self.chk_allow_project_rename)
 
+        self.chk_allow_guest_downloads = QCheckBox(
+            "Allow Session Guests to Download Active Project Files"
+        )
+        self.chk_allow_guest_downloads.setChecked(
+            bool(getattr(self.config_manager.settings, "remote_producer_allow_guest_downloads", False))
+        )
+        self.chk_allow_guest_downloads.setToolTip(
+            "When enabled, temporary Session ID/PIN guests can browse and download files "
+            "inside the currently active project folder only."
+        )
+        self.chk_allow_guest_downloads.toggled.connect(self._on_toggle_allow_guest_downloads)
+        p_layout.addWidget(self.chk_allow_guest_downloads)
+
         self.lbl_privacy_status = QLabel("")
         self.lbl_privacy_status.setWordWrap(True)
         self.lbl_privacy_status.setStyleSheet("font-size: 12px; color: #8B949E;")
@@ -504,7 +518,7 @@ class RemoteProducerDialog(QDialog):
         left_box = QGroupBox("Defined Local Web UI Accounts")
         left_layout = QVBoxLayout(left_box)
         self.web_users_list = QListWidget()
-        self.web_users_list.currentTextChanged.connect(self._on_web_user_selected)
+        self.web_users_list.currentItemChanged.connect(self._on_web_user_selected)
         left_layout.addWidget(self.web_users_list, stretch=1)
 
         self.btn_remove_web_user = QPushButton("✕ Remove Selected Account")
@@ -513,7 +527,7 @@ class RemoteProducerDialog(QDialog):
         left_layout.addWidget(self.btn_remove_web_user)
         row.addWidget(left_box, stretch=1)
 
-        right_box = QGroupBox("Add Account / Update Password")
+        right_box = QGroupBox("Add Account / Permissions / Password")
         right_layout = QVBoxLayout(right_box)
         form = QFormLayout()
         form.setSpacing(8)
@@ -526,6 +540,17 @@ class RemoteProducerDialog(QDialog):
             group="web_users",
         )
         form.addRow("Username:", self.web_username_edit)
+
+        self.web_role_combo = QComboBox()
+        self.web_role_combo.addItem("Admin (Full Access)", "admin")
+        self.web_role_combo.addItem("Producer (Projects & Scripts)", "producer")
+        self.web_role_combo.currentIndexChanged.connect(self._sync_web_role_permissions_ui)
+        form.addRow("Role:", self.web_role_combo)
+
+        self.chk_web_allow_downloads = QCheckBox("Allow File Explorer && Downloads")
+        self.chk_web_allow_downloads.setChecked(True)
+        self.chk_web_allow_downloads.setEnabled(False)
+        form.addRow("File Access:", self.chk_web_allow_downloads)
 
         self.web_password_edit = QLineEdit()
         self.web_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -557,6 +582,11 @@ class RemoteProducerDialog(QDialog):
         self.btn_add_web_user.clicked.connect(self._on_add_web_user)
         btn_row.addWidget(self.btn_add_web_user)
 
+        self.btn_save_web_perms = QPushButton("Save Role && Permissions")
+        self.btn_save_web_perms.setMinimumHeight(36)
+        self.btn_save_web_perms.clicked.connect(self._on_save_web_permissions)
+        btn_row.addWidget(self.btn_save_web_perms)
+
         self.btn_change_web_pw = QPushButton("Update Password")
         self.btn_change_web_pw.setMinimumHeight(36)
         self.btn_change_web_pw.clicked.connect(self._on_change_web_password)
@@ -571,16 +601,45 @@ class RemoteProducerDialog(QDialog):
 
         layout.addLayout(row, stretch=1)
 
+    def _sync_web_role_permissions_ui(self) -> None:
+        if not hasattr(self, "web_role_combo") or not hasattr(self, "chk_web_allow_downloads"):
+            return
+        role = str(self.web_role_combo.currentData() or "admin")
+        if role == "admin":
+            self.chk_web_allow_downloads.setChecked(True)
+            self.chk_web_allow_downloads.setEnabled(False)
+        else:
+            self.chk_web_allow_downloads.setEnabled(True)
+
     def _refresh_local_users(self) -> None:
         if not hasattr(self, "web_users_list"):
             return
         self.web_users_list.clear()
         for entry in self.remote_server.web_user_manager.list_users():
-            self.web_users_list.addItem(str(entry.get("username") or ""))
+            uname = str(entry.get("username") or "")
+            role = str(entry.get("role") or "admin").upper()
+            can_dl = role == "ADMIN" or bool(entry.get("can_download_files"))
+            label = f"{uname}  [{role} • Files: {'ON' if can_dl else 'OFF'}]"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, uname)
+            self.web_users_list.addItem(item)
 
-    def _on_web_user_selected(self, username: str) -> None:
-        if username:
-            self.web_username_edit.setText(username)
+    def _on_web_user_selected(
+        self, current: Optional[QListWidgetItem], _previous: Optional[QListWidgetItem] = None
+    ) -> None:
+        if current is None:
+            return
+        uname = str(current.data(Qt.ItemDataRole.UserRole) or current.text()).strip()
+        if not uname:
+            return
+        self.web_username_edit.setText(uname)
+        acct = self.remote_server.web_user_manager.get_user(uname)
+        if acct is not None:
+            role_idx = self.web_role_combo.findData(acct.role)
+            if role_idx >= 0:
+                self.web_role_combo.setCurrentIndex(role_idx)
+            self.chk_web_allow_downloads.setChecked(acct.effective_can_download_files)
+            self._sync_web_role_permissions_ui()
 
     def _set_web_users_status(self, msg: str, error: bool = False) -> None:
         color = "#F85149" if error else "#3FB950"
@@ -594,11 +653,47 @@ class RemoteProducerDialog(QDialog):
         if pw != pw2:
             self._set_web_users_status("Passwords do not match.", error=True)
             return
-        ok, msg = self.remote_server.web_user_manager.add_user(uname, pw)
+        role = str(self.web_role_combo.currentData() or "admin")
+        can_dl = True if role == "admin" else bool(self.chk_web_allow_downloads.isChecked())
+        ok, msg = self.remote_server.web_user_manager.add_user(
+            uname, pw, role=role, can_download_files=can_dl
+        )
         self._set_web_users_status(msg, error=not ok)
         if ok:
             self.web_password_edit.clear()
             self.web_password_confirm_edit.clear()
+            self._refresh_local_users()
+
+    def _on_save_web_permissions(self) -> None:
+        item = self.web_users_list.currentItem()
+        uname = self.web_username_edit.text().strip()
+        if not uname and item is not None:
+            uname = str(item.data(Qt.ItemDataRole.UserRole) or item.text()).strip()
+        if not uname:
+            self._set_web_users_status("Select a local account first.", error=True)
+            return
+        next_role = str(self.web_role_combo.currentData() or "admin")
+        next_dl = True if next_role == "admin" else bool(self.chk_web_allow_downloads.isChecked())
+
+        existing = self.remote_server.web_user_manager.get_user(uname)
+        if existing is not None and existing.role == "admin" and next_role == "producer":
+            admin_count = sum(
+                1
+                for u in self.remote_server.web_user_manager.list_users()
+                if u.get("role") == "admin"
+            )
+            if admin_count <= 1:
+                self._set_web_users_status(
+                    "Cannot demote the last remaining administrator account.",
+                    error=True,
+                )
+                return
+
+        ok, msg = self.remote_server.web_user_manager.update_user_permissions(
+            uname, role=next_role, can_download_files=next_dl
+        )
+        self._set_web_users_status(msg, error=not ok)
+        if ok:
             self._refresh_local_users()
 
     def _on_change_web_password(self) -> None:
@@ -616,7 +711,10 @@ class RemoteProducerDialog(QDialog):
 
     def _on_remove_web_user(self) -> None:
         item = self.web_users_list.currentItem()
-        uname = item.text() if item else self.web_username_edit.text().strip()
+        if item is not None:
+            uname = str(item.data(Qt.ItemDataRole.UserRole) or item.text()).strip()
+        else:
+            uname = self.web_username_edit.text().strip()
         if not uname:
             self._set_web_users_status("Select a local account to remove first.", error=True)
             return
@@ -801,6 +899,19 @@ class RemoteProducerDialog(QDialog):
         else:
             self.feedback_label.setText(
                 "Remote Producer Project Name editing disabled."
+            )
+
+    def _on_toggle_allow_guest_downloads(self, checked: bool) -> None:
+        self.config_manager.settings.remote_producer_allow_guest_downloads = bool(checked)
+        self.config_manager.save(commit_lbu=True)
+        self.remote_server.broadcast_state_snapshot()
+        if checked:
+            self.feedback_label.setText(
+                "✓ Session guests can now browse and download files from the active project folder."
+            )
+        else:
+            self.feedback_label.setText(
+                "Session guest file downloads disabled."
             )
 
     def _on_security_settings_changed(self, *_args) -> None:
