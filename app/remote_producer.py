@@ -3786,7 +3786,78 @@ class RemoteProducerServer:
   --text-primary: #E6EDF3;
   --text-secondary: #8B949E;
   --text-muted: #6E7681;
+  --scrollbar-thumb: #6E7B8B;
+  --scrollbar-track: #0D1014;
   accent-color: var(--brand-color);
+  scrollbar-width: auto;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}}
+.rte-editor,
+.table-wrapper.files-table-wrapper,
+.user-list {{
+  scrollbar-width: auto;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-gutter: stable;
+}}
+@media (prefers-contrast: more) {{
+  :root,
+  .rte-editor,
+  .table-wrapper.files-table-wrapper,
+  .user-list {{
+    --scrollbar-thumb: #F0F6FC;
+    --scrollbar-track: #090C10;
+  }}
+}}
+@supports not (scrollbar-color: auto) {{
+  :root,
+  .rte-editor,
+  .table-wrapper.files-table-wrapper,
+  .user-list {{
+    scrollbar-width: auto;
+  }}
+  :root::-webkit-scrollbar,
+  .rte-editor::-webkit-scrollbar,
+  .table-wrapper.files-table-wrapper::-webkit-scrollbar,
+  .user-list::-webkit-scrollbar {{
+    width: 22px;
+    height: 22px;
+  }}
+  @media (pointer: coarse) {{
+    :root::-webkit-scrollbar,
+    .rte-editor::-webkit-scrollbar,
+    .table-wrapper.files-table-wrapper::-webkit-scrollbar,
+    .user-list::-webkit-scrollbar {{
+      width: 28px;
+      height: 28px;
+    }}
+  }}
+  :root::-webkit-scrollbar-track,
+  .rte-editor::-webkit-scrollbar-track,
+  .table-wrapper.files-table-wrapper::-webkit-scrollbar-track,
+  .user-list::-webkit-scrollbar-track {{
+    background: var(--scrollbar-track);
+  }}
+  :root::-webkit-scrollbar-thumb,
+  .rte-editor::-webkit-scrollbar-thumb,
+  .table-wrapper.files-table-wrapper::-webkit-scrollbar-thumb,
+  .user-list::-webkit-scrollbar-thumb {{
+    background: var(--scrollbar-thumb);
+    border-radius: 10px;
+    border: 3px solid var(--scrollbar-track);
+    min-height: 48px;
+  }}
+  :root::-webkit-scrollbar-thumb:hover,
+  .rte-editor::-webkit-scrollbar-thumb:hover,
+  .table-wrapper.files-table-wrapper::-webkit-scrollbar-thumb:hover,
+  .user-list::-webkit-scrollbar-thumb:hover {{
+    background: #8B9BB0;
+  }}
+  :root::-webkit-scrollbar-thumb:active,
+  .rte-editor::-webkit-scrollbar-thumb:active,
+  .table-wrapper.files-table-wrapper::-webkit-scrollbar-thumb:active,
+  .user-list::-webkit-scrollbar-thumb:active {{
+    background: var(--brand-color);
+  }}
 }}
 * {{
   box-sizing: border-box;

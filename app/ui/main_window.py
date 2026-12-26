@@ -18,6 +18,7 @@ from PyQt6.QtGui import (
     QResizeEvent,
 )
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -1276,6 +1277,12 @@ class MainWindow(QMainWindow):
         self.recordings_list = QListWidget()
         self.recordings_item_delegate = RecordingClipItemDelegate(self.recordings_list)
         self.recordings_list.setItemDelegate(self.recordings_item_delegate)
+        self.recordings_list.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+        self.recordings_list.setHorizontalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
         self.recordings_list.setToolTip(
             "Finished WAV recordings in the active project subfolder (/storage/<ProjectName>/). "
             "Select a file and click its Play/Pause button on the right (or double-click / press [P]) to play back "
@@ -1291,6 +1298,11 @@ class MainWindow(QMainWindow):
         if v_scroll is not None:
             v_scroll.valueChanged.connect(
                 lambda _val: self._reposition_inline_play_button()
+            )
+            v_scroll.rangeChanged.connect(
+                lambda _min, _max: QTimer.singleShot(
+                    0, self._reposition_inline_play_button
+                )
             )
 
         # Inline Play/Pause button rendered on the rightmost side of the selected file entry

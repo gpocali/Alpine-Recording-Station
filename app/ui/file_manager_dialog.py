@@ -10,6 +10,7 @@ from typing import Callable, List, Optional, Tuple
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QColor, QKeyEvent, QPalette, QResizeEvent
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -624,6 +625,12 @@ class StorageFileManagerDialog(QDialog):
         folders_layout.addLayout(folders_hdr_row)
 
         self.project_list = QListWidget()
+        self.project_list.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+        self.project_list.setHorizontalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
         self.project_list.setToolTip(
             "Select 'All Projects' to view files across every project, or select a specific project folder "
             "to filter files, clean up takes, or delete the folder."
@@ -728,6 +735,12 @@ class StorageFileManagerDialog(QDialog):
 
         # Full-screen Recordings List Widget
         self.files_list = QListWidget()
+        self.files_list.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+        self.files_list.setHorizontalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
         self.files_list.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )

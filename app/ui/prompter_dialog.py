@@ -13,6 +13,7 @@ from PyQt6.QtGui import (
     QKeyEvent,
     QPainter,
     QPen,
+    QResizeEvent,
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
@@ -47,6 +48,7 @@ from app.ui.styles import (
     build_main_stylesheet,
     build_pause_record_button_style,
     build_record_button_style,
+    build_scrollbar_stylesheet,
     build_talkback_button_style,
     compute_scale_factor,
 )
@@ -228,8 +230,11 @@ class PrompterDialog(QDialog):
 
         self._external_script_signal.connect(self._apply_external_script_update)
 
+        self._ui_built = False
         self._build_ui()
+        self._ui_built = True
         self.setStyleSheet(build_main_stylesheet(self._scale))
+        self._apply_script_view_style()
         self._apply_font_size()
         self._update_mode_controls()
 
@@ -335,16 +340,22 @@ class PrompterDialog(QDialog):
 
         # 2. Main Rich-Text Script Display (Devotes Majority of Space to Text)
         self.script_view = _PrompterTextView(self)
+        self.script_view.setObjectName("PrompterScriptView")
+        self.script_view.document().setDocumentMargin(12)
         self.script_view.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        self.script_view.setStyleSheet(
-            "QTextEdit { background-color: #090C10; color: #F0F6FC; "
-            "border: 1px solid #262C36; border-radius: 10px; padding: 24px 44px; "
-            "selection-background-color: #1F6FEB; selection-color: #FFFFFF; }"
-        )
+        self._apply_script_view_style()
         self.script_view.wheel_delta.connect(self._on_script_wheel)
         self.script_view.word_clicked.connect(self._on_script_word_clicked)
+        script_sb = self.script_view.verticalScrollBar()
+        if script_sb is not None:
+            script_sb.sliderMoved.connect(
+                lambda _v: self._sync_tracker_to_reading_guide()
+            )
+            script_sb.actionTriggered.connect(
+                lambda _a: QTimer.singleShot(0, self._sync_tracker_to_reading_guide)
+            )
         root.addWidget(self.script_view, stretch=1)
 
         # 3. Slim Prompter Controls Ribbon (Text Size, Direct/Autoscroll, Speed, Edit)
@@ -449,6 +460,27 @@ class PrompterDialog(QDialog):
         rib_layout.addWidget(self.btn_cancel_edit)
 
         root.addWidget(ribbon, stretch=0)
+
+    def _apply_script_view_style(self) -> None:
+        """Apply Prompter display style with extra-wide prominent touchscreen scrollbars."""
+        base_qss = (
+            "QTextEdit#PrompterScriptView { background-color: #090C10; color: #F0F6FC; "
+            "border: 1px solid #262C36; border-radius: 10px; padding: 20px 14px 20px 36px; "
+            "selection-background-color: #1F6FEB; selection-color: #FFFFFF; }\n"
+        )
+        self.script_view.setStyleSheet(
+            base_qss + build_scrollbar_stylesheet(self._scale, prominent=True)
+        )
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if not getattr(self, "_ui_built", False):
+            return
+        self._scale = compute_scale_factor(
+            max(640, self.width()), max(420, self.height())
+        )
+        self.setStyleSheet(build_main_stylesheet(self._scale))
+        self._apply_script_view_style()
 
     def _ribbon_btn_style(self, variant: str = "default", icon_only: bool = False) -> str:
         """Compact button stylesheet so ribbon labels & glyphs are never clipped by global QPushButton padding."""

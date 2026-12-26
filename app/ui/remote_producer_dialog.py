@@ -16,6 +16,7 @@ from typing import List, Optional
 from PyQt6.QtCore import QSignalBlocker, Qt, QTimer
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPalette
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -518,6 +519,12 @@ class RemoteProducerDialog(QDialog):
         left_box = QGroupBox("Defined Local Web UI Accounts")
         left_layout = QVBoxLayout(left_box)
         self.web_users_list = QListWidget()
+        self.web_users_list.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+        self.web_users_list.setHorizontalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
         self.web_users_list.currentItemChanged.connect(self._on_web_user_selected)
         left_layout.addWidget(self.web_users_list, stretch=1)
 

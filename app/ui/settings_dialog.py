@@ -6,6 +6,7 @@ from typing import Dict, List, Optional
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -454,6 +455,12 @@ class SettingsDialog(QDialog):
         left_box = QGroupBox("Authorized Samba Users")
         left_layout = QVBoxLayout(left_box)
         self.samba_users_list = QListWidget()
+        self.samba_users_list.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+        self.samba_users_list.setHorizontalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
         self.samba_users_list.currentTextChanged.connect(self._on_samba_user_selected)
         left_layout.addWidget(self.samba_users_list, stretch=1)
 

@@ -15,12 +15,138 @@ def compute_scale_factor(width: int, height: int) -> float:
     return min(w_scale, h_scale)
 
 
+def compute_scrollbar_metrics(
+    scale: float = 1.0, prominent: bool = False
+) -> dict[str, int]:
+    """Compute resolution-scaled touchscreen scrollbar dimensions in pixels."""
+    s = max(0.55, float(scale))
+    if prominent:
+        thickness = max(38, int(round(44 * s)))
+        handle_min = max(72, int(round(88 * s)))
+        padding = max(4, int(round(5 * s)))
+        track_radius = max(8, int(round(10 * s)))
+        handle_radius = max(6, min(16, (thickness - 2 - padding * 2) // 2))
+    else:
+        thickness = max(28, int(round(34 * s)))
+        handle_min = max(52, int(round(64 * s)))
+        padding = max(3, int(round(4 * s)))
+        track_radius = max(6, int(round(8 * s)))
+        handle_radius = max(4, min(12, (thickness - 2 - padding * 2) // 2))
+    return {
+        "thickness": thickness,
+        "handle_min": handle_min,
+        "padding": padding,
+        "track_radius": track_radius,
+        "handle_radius": handle_radius,
+    }
+
+
+def build_scrollbar_stylesheet(
+    scale: float = 1.0,
+    prominent: bool = False,
+    selector_prefix: str = "",
+) -> str:
+    """Return high-contrast, wide touchscreen-friendly QScrollBar QSS rules."""
+    m = compute_scrollbar_metrics(scale, prominent=prominent)
+    thickness = m["thickness"]
+    handle_min = m["handle_min"]
+    padding = m["padding"]
+    track_radius = m["track_radius"]
+    handle_radius = m["handle_radius"]
+    p = selector_prefix
+    corner_rule = (
+        """
+    QAbstractScrollArea::corner {
+        background-color: #0D1014;
+        border: none;
+    }
+    """
+        if p == ""
+        else ""
+    )
+
+    return f"""
+    {p}QScrollBar:vertical {{
+        background-color: #0D1014;
+        border: 1px solid #262C36;
+        border-radius: {track_radius}px;
+        width: {thickness}px;
+        margin: 0px;
+        padding: {padding}px;
+    }}
+
+    {p}QScrollBar:horizontal {{
+        background-color: #0D1014;
+        border: 1px solid #262C36;
+        border-radius: {track_radius}px;
+        height: {thickness}px;
+        margin: 0px;
+        padding: {padding}px;
+    }}
+
+    {p}QScrollBar::handle:vertical {{
+        background-color: #4B5665;
+        border: 1px solid #6E7B8B;
+        border-radius: {handle_radius}px;
+        min-height: {handle_min}px;
+    }}
+
+    {p}QScrollBar::handle:horizontal {{
+        background-color: #4B5665;
+        border: 1px solid #6E7B8B;
+        border-radius: {handle_radius}px;
+        min-width: {handle_min}px;
+    }}
+
+    {p}QScrollBar::handle:vertical:hover,
+    {p}QScrollBar::handle:horizontal:hover {{
+        background-color: #5F6E82;
+        border: 1px solid #79C0FF;
+    }}
+
+    {p}QScrollBar::handle:vertical:pressed,
+    {p}QScrollBar::handle:horizontal:pressed {{
+        background-color: #388BFD;
+        border: 1px solid #79C0FF;
+    }}
+
+    {p}QScrollBar::handle:vertical:disabled,
+    {p}QScrollBar::handle:horizontal:disabled {{
+        background-color: #21262D;
+        border: 1px solid #30363D;
+    }}
+
+    {p}QScrollBar::add-line:vertical,
+    {p}QScrollBar::sub-line:vertical,
+    {p}QScrollBar::add-line:horizontal,
+    {p}QScrollBar::sub-line:horizontal,
+    {p}QScrollBar::up-arrow:vertical,
+    {p}QScrollBar::down-arrow:vertical,
+    {p}QScrollBar::left-arrow:horizontal,
+    {p}QScrollBar::right-arrow:horizontal {{
+        width: 0px;
+        height: 0px;
+        border: none;
+        background: none;
+    }}
+
+    {p}QScrollBar::add-page:vertical,
+    {p}QScrollBar::sub-page:vertical,
+    {p}QScrollBar::add-page:horizontal,
+    {p}QScrollBar::sub-page:horizontal {{
+        background: none;
+        border: none;
+    }}
+    {corner_rule}"""
+
+
 def build_combo_popup_stylesheet(scale: float = 1.0) -> str:
     """Return explicit dark stylesheet for a QComboBox dropdown popup view."""
     base_font = max(11, int(round(14 * scale)))
     input_pad_v = max(6, int(round(8 * scale)))
     input_pad_h = max(8, int(round(12 * scale)))
     item_min_h = max(22, int(round(28 * scale)))
+    scrollbar_qss = build_scrollbar_stylesheet(scale, prominent=False)
 
     return f"""
     QAbstractItemView {{
@@ -46,13 +172,14 @@ def build_combo_popup_stylesheet(scale: float = 1.0) -> str:
         background-color: #1F6FEB;
         color: #FFFFFF;
     }}
+    {scrollbar_qss}
     """
 
 
 def configure_combo_box_popup(combo: QComboBox, scale: float = 1.0) -> None:
     """Configure QComboBox delegate, popup palette, and stylesheet so unselected options are readable."""
     from PyQt6.QtGui import QColor, QPalette
-    from PyQt6.QtWidgets import QStyledItemDelegate
+    from PyQt6.QtWidgets import QAbstractItemView, QStyledItemDelegate
 
     combo.setItemDelegate(QStyledItemDelegate(combo))
 
@@ -91,6 +218,8 @@ def configure_combo_box_popup(combo: QComboBox, scale: float = 1.0) -> None:
     if view is not None:
         view.setPalette(palette)
         view.setAutoFillBackground(True)
+        view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        view.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         view.setStyleSheet(build_combo_popup_stylesheet(scale))
         viewport = view.viewport()
         if viewport is not None:
@@ -321,6 +450,7 @@ def build_main_stylesheet(scale: float = 1.0) -> str:
         padding: 6px 10px;
         font-size: {small_font}px;
     }}
+    {build_scrollbar_stylesheet(scale, prominent=False)}
     """
 
 

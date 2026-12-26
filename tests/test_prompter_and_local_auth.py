@@ -443,8 +443,115 @@ class TestPrompterDialogAndSettingsUi(unittest.TestCase):
                 preserve_position=True,
             )
             self.assertEqual(dlg.tracker.get_current_token().normalized, "anchor")  # type: ignore[union-attr]
+
+            # Verify Prompter uses extra-wide touchscreen scrollbars and drag sync does not error
+            self.assertEqual(dlg.script_view.objectName(), "PrompterScriptView")
+            dlg.resize(1280, 720)
+            self._app.processEvents()
+            self.assertIn("width: 44px;", dlg.script_view.styleSheet())
+            script_sb = dlg.script_view.verticalScrollBar()
+            self.assertIsNotNone(script_sb)
+            self.assertGreaterEqual(script_sb.sizeHint().width(), 38)
+            script_sb.sliderMoved.emit(0)
         finally:
             dlg.close()
+
+    def test_other_studio_interfaces_use_wide_scrollbars_and_per_pixel_scroll(self) -> None:
+        from PyQt6.QtWidgets import QAbstractItemView, QComboBox, QScrollArea
+        from app.remote_producer import RemoteProducerServer
+        from app.samba_manager import SambaManager
+        from app.ui.file_manager_dialog import StorageFileManagerDialog
+        from app.ui.main_window import HelpDialog, MainWindow
+        from app.ui.remote_producer_dialog import RemoteProducerDialog
+        from app.ui.settings_dialog import SettingsDialog
+
+        sm = SambaManager(self.cfg)
+        sm.pdbedit_bin = None
+        sm.smbpasswd_bin = None
+        srv = RemoteProducerServer(
+            audio_engine=self.engine,
+            config_manager=self.cfg,
+            samba_manager=sm,
+            host="127.0.0.1",
+            port=0,
+            runtime_dir=Path(self._tmp.name) / "runtime",
+        )
+        win = MainWindow(
+            config_manager=self.cfg,
+            audio_engine=self.engine,
+            samba_manager=sm,
+            fullscreen=False,
+            remote_producer_server=srv,
+        )
+        win.resize(1280, 720)
+        help_dlg = HelpDialog(parent=win)
+        fm_dlg = StorageFileManagerDialog(
+            config_manager=self.cfg,
+            audio_engine=self.engine,
+            fullscreen=False,
+            parent=win,
+        )
+        settings_dlg = SettingsDialog(
+            config_manager=self.cfg,
+            audio_engine=self.engine,
+            samba_manager=sm,
+            parent=win,
+        )
+        rp_dlg = RemoteProducerDialog(
+            remote_server=srv,
+            audio_engine=self.engine,
+            config_manager=self.cfg,
+            parent=win,
+        )
+        try:
+            self._app.processEvents()
+            per_pixel_lists = [
+                win.recordings_list,
+                fm_dlg.project_list,
+                fm_dlg.files_list,
+                settings_dlg.samba_users_list,
+                rp_dlg.web_users_list,
+            ]
+            for lst in per_pixel_lists:
+                self.assertEqual(
+                    lst.verticalScrollMode(), QAbstractItemView.ScrollMode.ScrollPerPixel
+                )
+                self.assertEqual(
+                    lst.horizontalScrollMode(), QAbstractItemView.ScrollMode.ScrollPerPixel
+                )
+                sb = lst.verticalScrollBar()
+                self.assertIsNotNone(sb)
+                self.assertGreaterEqual(sb.sizeHint().width(), 28)
+
+            scroll_areas = help_dlg.findChildren(QScrollArea)
+            self.assertGreaterEqual(len(scroll_areas), 1)
+            for sa in scroll_areas:
+                sb = sa.verticalScrollBar()
+                self.assertIsNotNone(sb)
+                self.assertGreaterEqual(sb.sizeHint().width(), 28)
+
+            combos = settings_dlg.findChildren(QComboBox)
+            self.assertGreaterEqual(len(combos), 1)
+            for combo in combos:
+                view = combo.view()
+                self.assertIsNotNone(view)
+                self.assertEqual(
+                    view.verticalScrollMode(), QAbstractItemView.ScrollMode.ScrollPerPixel
+                )
+                self.assertEqual(
+                    view.horizontalScrollMode(), QAbstractItemView.ScrollMode.ScrollPerPixel
+                )
+                sb = view.verticalScrollBar()
+                self.assertIsNotNone(sb)
+                self.assertGreaterEqual(sb.sizeHint().width(), 28)
+        finally:
+            rp_dlg.close()
+            settings_dlg.close()
+            fm_dlg.close()
+            help_dlg.close()
+            win.close()
+            srv.shutdown()
+            self._app.processEvents()
 
     def test_settings_dialog_saves_prompter_display_and_scroll_settings(self) -> None:
         from app.samba_manager import SambaManager
@@ -477,6 +584,35 @@ class TestPrompterStylesAndGlyphPackages(unittest.TestCase):
         self.assertIn("QDoubleSpinBox:focus", css)
         self.assertIn("QSpinBox::up-button, QDoubleSpinBox::up-button", css)
         self.assertIn("QSpinBox::down-button, QDoubleSpinBox::down-button", css)
+
+    def test_touch_friendly_wide_scrollbar_styles_and_metrics(self) -> None:
+        from app.ui.styles import (
+            build_combo_popup_stylesheet,
+            build_main_stylesheet,
+            compute_scrollbar_metrics,
+        )
+
+        std_1x = compute_scrollbar_metrics(1.0, prominent=False)
+        pro_1x = compute_scrollbar_metrics(1.0, prominent=True)
+        self.assertEqual(std_1x["thickness"], 34)
+        self.assertEqual(pro_1x["thickness"], 44)
+        for s in (0.8, 1.0, 1.5):
+            self.assertGreater(
+                compute_scrollbar_metrics(s, prominent=True)["thickness"],
+                compute_scrollbar_metrics(s, prominent=False)["thickness"],
+            )
+
+        main_qss = build_main_stylesheet(1.0)
+        combo_qss = build_combo_popup_stylesheet(1.0)
+        for qss in (main_qss, combo_qss):
+            self.assertIn("QScrollBar:vertical", qss)
+            self.assertIn("QScrollBar:horizontal", qss)
+            self.assertIn("width: 34px;", qss)
+            self.assertIn("height: 34px;", qss)
+            self.assertIn("min-height: 64px;", qss)
+            self.assertIn("QScrollBar::handle:vertical:pressed", qss)
+            self.assertIn("QScrollBar::add-line:vertical", qss)
+        self.assertIn("QAbstractScrollArea::corner", main_qss)
 
     def test_installer_and_launcher_configure_alpine_font_and_glyph_packages(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
@@ -638,6 +774,11 @@ class TestAdminWebSettingsAPI(unittest.TestCase):
             'id="subtab-webusers"',
             'id="confirm-dialog"',
             'let authRole = "admin";',
+            '--scrollbar-thumb:',
+            '--scrollbar-track:',
+            'scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);',
+            '@media (prefers-contrast: more)',
+            '@supports not (scrollbar-color: auto)',
         ):
             self.assertIn(token_str, html)
 
