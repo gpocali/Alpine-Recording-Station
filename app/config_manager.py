@@ -267,6 +267,7 @@ class RecorderSettings:
     prompter_scroll_mode: str = "direct"  # 'direct' or 'autoscroll'
     ssl_cert_path: str = ""
     ssl_key_path: str = ""
+    git_repo_path: str = ""
     storage_dir: str = DEFAULT_STORAGE_DIR
     known_device_defaults: dict = field(default_factory=dict)
 

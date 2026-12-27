@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+import threading
+from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -18,6 +19,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QTabWidget,
@@ -45,6 +47,7 @@ from app.prompter_engine import (
     MIN_PROMPTER_FONT_SIZE,
 )
 from app.samba_manager import SambaManager
+from app.system_updater import SystemUpdater
 from app.ui.on_screen_keyboard import OnScreenKeyboardController
 from app.ui.styles import (
     build_main_stylesheet,
@@ -61,12 +64,18 @@ class SettingsDialog(QDialog):
         config_manager: ConfigManager,
         audio_engine: AudioEngine,
         samba_manager: SambaManager,
+        system_updater: Optional[SystemUpdater] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.config_manager = config_manager
         self.audio_engine = audio_engine
         self.samba_manager = samba_manager
+        self.system_updater = (
+            system_updater
+            if system_updater is not None
+            else SystemUpdater(config_manager=config_manager)
+        )
 
         self.setWindowTitle("Settings & Samba Share Administration")
         self.setModal(True)
@@ -87,6 +96,9 @@ class SettingsDialog(QDialog):
         self._device_map: Dict[str, AudioDeviceCapabilities] = {}
         self._initializing = True
         self.exit_to_console_requested = False
+        self._update_check_busy = False
+        self._pending_check_result: Optional[Dict[str, Any]] = None
+        self._last_update_job_state = "idle"
 
         self.osk_controller = OnScreenKeyboardController(
             is_enabled=self._is_osk_enabled,
@@ -98,6 +110,12 @@ class SettingsDialog(QDialog):
         self._register_osk_fields()
         self._populate_devices_and_settings()
         self._refresh_samba_users()
+        self._refresh_system_update_ui()
+        self._update_poll_timer = QTimer(self)
+        self._update_poll_timer.setInterval(1000)
+        self._update_poll_timer.timeout.connect(self._on_update_poll_tick)
+        if self._last_update_job_state == "running":
+            self._update_poll_timer.start()
         self._initializing = False
 
     def _apply_styles(self) -> None:
@@ -127,6 +145,11 @@ class SettingsDialog(QDialog):
         self.samba_tab = QWidget()
         self._build_samba_tab(self.samba_tab)
         self.tabs.addTab(self.samba_tab, "Samba Share Administration")
+
+        # Tab 4: System & Software Updates
+        self.system_tab = QWidget()
+        self._build_system_tab(self.system_tab)
+        self.tabs.addTab(self.system_tab, "System && Updates")
 
         # Bottom action buttons
         bottom_bar = QHBoxLayout()
@@ -536,6 +559,109 @@ class SettingsDialog(QDialog):
         content_row.addWidget(right_box, stretch=1)
         layout.addLayout(content_row, stretch=1)
 
+    def _build_system_tab(self, container: QWidget) -> None:
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        intro = QLabel(
+            "Pull the latest commits from the configured Git repository (git pull --ff-only) "
+            "and run install.sh in a detached background process. The kiosk UI and Web UI "
+            "will briefly restart when install.sh completes."
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #8B949E;")
+        layout.addWidget(intro)
+
+        repo_box = QGroupBox("Git Repository Path")
+        repo_row = QHBoxLayout(repo_box)
+        repo_row.setContentsMargins(12, 10, 12, 10)
+        repo_row.setSpacing(8)
+
+        self.repo_path_edit = QLineEdit()
+        self.repo_path_edit.setPlaceholderText(
+            "Auto-detected (leave blank, or enter path containing .git and install.sh)"
+        )
+        self.repo_path_edit.setText(
+            str(getattr(self.config_manager.settings, "git_repo_path", "") or "")
+        )
+        repo_row.addWidget(self.repo_path_edit, stretch=1)
+
+        self.repo_path_osk_btn = QPushButton("⌨")
+        self.repo_path_osk_btn.setToolTip(
+            "Open On-Screen Touch Keyboard to edit repository path"
+        )
+        self.repo_path_osk_btn.clicked.connect(
+            lambda: self.osk_controller.open_for_line_edit(self.repo_path_edit)
+        )
+        repo_row.addWidget(self.repo_path_osk_btn)
+
+        self.save_repo_path_btn = QPushButton("Save Path")
+        self.save_repo_path_btn.setToolTip(
+            "Validate and persist the Git repository directory"
+        )
+        self.save_repo_path_btn.clicked.connect(self._on_save_repo_path)
+        repo_row.addWidget(self.save_repo_path_btn)
+
+        self.reset_repo_path_btn = QPushButton("Auto-Detect")
+        self.reset_repo_path_btn.setToolTip(
+            "Clear custom path and automatically detect the repository"
+        )
+        self.reset_repo_path_btn.clicked.connect(self._on_reset_repo_path)
+        repo_row.addWidget(self.reset_repo_path_btn)
+
+        layout.addWidget(repo_box)
+
+        self.update_info_label = QLabel("Loading repository status...")
+        self.update_info_label.setWordWrap(True)
+        self.update_info_label.setStyleSheet(
+            "background-color: #0D1014; color: #C9D1D9; padding: 10px 12px; "
+            "border-radius: 6px; border: 1px solid #30363D; font-family: monospace;"
+        )
+        layout.addWidget(self.update_info_label)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(10)
+
+        self.check_updates_btn = QPushButton("↻ Check for Updates")
+        self.check_updates_btn.setToolTip(
+            "Run git fetch and check if newer commits are available from the remote"
+        )
+        self.check_updates_btn.clicked.connect(self._on_check_updates_clicked)
+        action_row.addWidget(self.check_updates_btn)
+
+        self.run_update_btn = QPushButton("↓ Update Repo && Run install.sh")
+        self.run_update_btn.setToolTip(
+            "Run git pull --ff-only and execute install.sh in the background"
+        )
+        self.run_update_btn.setStyleSheet(
+            "background-color: #1F883D; color: #FFFFFF; font-weight: bold;"
+        )
+        self.run_update_btn.clicked.connect(self._on_run_update_clicked)
+        action_row.addWidget(self.run_update_btn)
+
+        action_row.addStretch(1)
+        layout.addLayout(action_row)
+
+        self.update_status_label = QLabel("")
+        self.update_status_label.setWordWrap(True)
+        self.update_status_label.setStyleSheet("color: #58A6FF;")
+        layout.addWidget(self.update_status_label)
+
+        log_label = QLabel("Live Update Log:")
+        log_label.setStyleSheet("color: #8B949E; font-weight: bold;")
+        layout.addWidget(log_label)
+
+        self.update_log_view = QPlainTextEdit()
+        self.update_log_view.setReadOnly(True)
+        self.update_log_view.setPlaceholderText("No update log yet.")
+        self.update_log_view.setStyleSheet(
+            "QPlainTextEdit { background-color: #090C10; color: #C9D1D9; "
+            "border: 1px solid #262C36; border-radius: 6px; "
+            "font-family: monospace; font-size: 12px; padding: 6px; }"
+        )
+        layout.addWidget(self.update_log_view, stretch=1)
+
     # -------------------------------------------------------------------------
     # Audio Hardware & Settings Logic
     # -------------------------------------------------------------------------
@@ -617,6 +743,8 @@ class SettingsDialog(QDialog):
         osk_idx = self.osk_combo.findData(bool(settings.on_screen_keyboard))
         self.osk_combo.setCurrentIndex(osk_idx if osk_idx >= 0 else 0)
         self.samba_osk_btn.setVisible(self._is_osk_enabled())
+        if hasattr(self, "repo_path_osk_btn"):
+            self.repo_path_osk_btn.setVisible(self._is_osk_enabled())
 
         tf_idx = self.clock_time_format_combo.findData(
             str(getattr(settings, "clock_time_format", "12h") or "12h")
@@ -677,6 +805,12 @@ class SettingsDialog(QDialog):
             hint="Re-enter password to confirm",
             group="samba_credentials",
         )
+        if hasattr(self, "repo_path_edit"):
+            self.osk_controller.register_line_edit(
+                self.repo_path_edit,
+                title="Git Repository Path",
+                hint="Directory containing .git and install.sh (blank for auto-detect)",
+            )
         self.osk_controller.attach_to_container(self)
 
     def _is_osk_enabled(self) -> bool:
@@ -685,8 +819,11 @@ class SettingsDialog(QDialog):
         return bool(self.config_manager.settings.on_screen_keyboard)
 
     def _on_osk_setting_changed(self, _index: int) -> None:
+        enabled = self._is_osk_enabled()
         if hasattr(self, "samba_osk_btn"):
-            self.samba_osk_btn.setVisible(self._is_osk_enabled())
+            self.samba_osk_btn.setVisible(enabled)
+        if hasattr(self, "repo_path_osk_btn"):
+            self.repo_path_osk_btn.setVisible(enabled)
 
     def _on_open_samba_osk(self) -> None:
         if not self.samba_username_edit.text().strip():
@@ -1010,3 +1147,195 @@ class SettingsDialog(QDialog):
             f"color: {color}; font-weight: bold; margin-top: 8px;"
         )
         self.samba_status_label.setText(message)
+
+    # -------------------------------------------------------------------------
+    # System & Software Updates Logic
+    # -------------------------------------------------------------------------
+    def _set_update_status(self, message: str, error: bool = False) -> None:
+        color = "#F85149" if error else "#3FB950"
+        self.update_status_label.setStyleSheet(
+            f"color: {color}; font-weight: bold;"
+        )
+        self.update_status_label.setText(message)
+
+    def _refresh_system_update_ui(self, status_data: Optional[Dict[str, Any]] = None) -> None:
+        data = status_data if status_data is not None else self.system_updater.get_status()
+        repo = data.get("repo") or {}
+        job = data.get("job") or {}
+        job_state = str(job.get("state") or "idle")
+        self._last_update_job_state = job_state
+
+        lines: List[str] = []
+        if not repo.get("git_available"):
+            lines.append("Status: ⚠ git binary not found on this system")
+        elif not repo.get("repo_valid"):
+            lines.append("Status: ⚠ Repository not configured / invalid")
+            if repo.get("repo_error"):
+                lines.append(f"Details: {repo['repo_error']}")
+        else:
+            dirty_files = list(repo.get("dirty_files") or [])
+            dirty_note = (
+                f"  |  ⚠ Uncommitted changes: {', '.join(dirty_files)}"
+                if dirty_files
+                else "  |  Working tree clean"
+            )
+            lines.append(f"Repository: {repo.get('repo_path') or '--'}")
+            lines.append(
+                f"Branch: {repo.get('branch') or 'unknown'}  |  "
+                f"Commit: {repo.get('commit_hash') or 'unknown'}{dirty_note}"
+            )
+            if repo.get("commit_subject"):
+                lines.append(f"Latest: {repo['commit_subject']}")
+            if repo.get("remote_url"):
+                lines.append(f"Remote: {repo['remote_url']}")
+            chk = repo.get("last_check")
+            if isinstance(chk, dict):
+                if chk.get("ok"):
+                    lines.append(f"Remote Check: {chk.get('message') or 'Checked'}")
+                    incoming = list(chk.get("incoming_commits") or [])
+                    if incoming:
+                        lines.append("Incoming:")
+                        for inc in incoming[:5]:
+                            lines.append(f"  {inc}")
+                else:
+                    lines.append(f"Remote Check: ⚠ {chk.get('error') or 'Check failed'}")
+
+        if job_state != "idle":
+            label_map = {
+                "running": f"↻ Updating ({job.get('step') or 'running'})",
+                "succeeded": "✓ Update Succeeded",
+                "failed": "⚠ Update Failed",
+            }
+            msg = str(job.get("message") or "")
+            suffix = f" - {msg}" if msg else ""
+            lines.append(f"Last Update: {label_map.get(job_state, job_state)}{suffix}")
+
+        self.update_info_label.setText("\n".join(lines))
+
+        if job_state == "failed" or not repo.get("git_available") or not repo.get("repo_valid"):
+            fg, bg, border = "#FF6B7A", "#240D11", "#F85149"
+        elif repo.get("dirty"):
+            fg, bg, border = "#FFDF5D", "#19150B", "#D29922"
+        elif job_state == "running":
+            fg, bg, border = "#79C0FF", "#0E1B2B", "#388BFD"
+        elif job_state == "succeeded":
+            fg, bg, border = "#7EE787", "#0F2D1E", "#2EA043"
+        else:
+            fg, bg, border = "#C9D1D9", "#0D1014", "#30363D"
+
+        self.update_info_label.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; padding: 10px 12px; "
+            f"border-radius: 6px; border: 1px solid {border}; font-family: monospace;"
+        )
+
+        is_rec = bool(self.audio_engine.is_recording or self.audio_engine.is_record_paused)
+        can_check = bool(
+            not self._update_check_busy
+            and job_state != "running"
+            and repo.get("git_available")
+            and repo.get("repo_valid")
+        )
+        can_run = bool(
+            not is_rec
+            and job_state != "running"
+            and repo.get("git_available")
+            and repo.get("repo_valid")
+            and repo.get("sh_available")
+            and not repo.get("dirty")
+        )
+        self.check_updates_btn.setEnabled(can_check)
+        self.run_update_btn.setEnabled(can_run)
+
+        log_text = str(job.get("log_tail") or "").strip()
+        if self.update_log_view.toPlainText() != log_text:
+            self.update_log_view.setPlainText(log_text)
+            sb = self.update_log_view.verticalScrollBar()
+            if sb is not None:
+                sb.setValue(sb.maximum())
+
+    def _on_save_repo_path(self) -> None:
+        ok, msg, _resolved = self.system_updater.set_repo_path(self.repo_path_edit.text())
+        self._set_update_status(msg, error=not ok)
+        self._refresh_system_update_ui()
+
+    def _on_reset_repo_path(self) -> None:
+        self.repo_path_edit.clear()
+        ok, msg, _resolved = self.system_updater.set_repo_path("")
+        self._set_update_status(msg, error=not ok)
+        self._refresh_system_update_ui()
+
+    def _on_check_updates_clicked(self) -> None:
+        if self._update_check_busy or self._last_update_job_state == "running":
+            return
+        self._update_check_busy = True
+        self._pending_check_result = None
+        self.check_updates_btn.setEnabled(False)
+        self._set_update_status("↻ Checking remote Git repository for updates...", error=False)
+        if not self._update_poll_timer.isActive():
+            self._update_poll_timer.start()
+
+        def _worker() -> None:
+            result = self.system_updater.check_for_updates()
+            self._pending_check_result = result
+
+        threading.Thread(target=_worker, daemon=True, name="UpdateCheckWorker").start()
+
+    def _on_run_update_clicked(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "Update Repository & Run install.sh",
+            "Pull the latest Git changes (git pull --ff-only) and run install.sh in the background?\n\n"
+            "The studio kiosk UI and Web UI will briefly restart when install.sh finishes.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        is_rec = bool(self.audio_engine.is_recording or self.audio_engine.is_record_paused)
+        ok, msg, _code, data = self.system_updater.start_update(is_recording=is_rec)
+        self._set_update_status(msg, error=not ok)
+        self._refresh_system_update_ui(data)
+        if ok and not self._update_poll_timer.isActive():
+            self._update_poll_timer.start()
+
+    def _on_update_poll_tick(self) -> None:
+        if self._pending_check_result is not None:
+            res = self._pending_check_result
+            self._pending_check_result = None
+            self._update_check_busy = False
+            chk = (res.get("repo") or {}).get("last_check") or {}
+            if chk.get("ok"):
+                self._set_update_status(f"✓ {chk.get('message') or 'Update check complete.'}", error=False)
+            else:
+                self._set_update_status(str(chk.get("error") or "Update check failed."), error=True)
+            self._refresh_system_update_ui(res)
+            if self._last_update_job_state != "running":
+                self._update_poll_timer.stop()
+            return
+
+        if self._update_check_busy:
+            return
+
+        was_running = self._last_update_job_state == "running"
+        data = self.system_updater.get_status()
+        self._refresh_system_update_ui(data)
+        job = data.get("job") or {}
+        state = str(job.get("state") or "idle")
+        if was_running and state != "running":
+            self._update_poll_timer.stop()
+            if state == "succeeded":
+                self._set_update_status(f"✓ {job.get('message') or 'Update succeeded.'}", error=False)
+            elif state == "failed":
+                self._set_update_status(f"⚠ {job.get('message') or 'Update failed.'}", error=True)
+        elif state != "running":
+            self._update_poll_timer.stop()
+
+    def done(self, result: int) -> None:
+        if hasattr(self, "_update_poll_timer") and self._update_poll_timer.isActive():
+            self._update_poll_timer.stop()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if hasattr(self, "_update_poll_timer") and self._update_poll_timer.isActive():
+            self._update_poll_timer.stop()
+        super().closeEvent(event)

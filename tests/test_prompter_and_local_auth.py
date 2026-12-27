@@ -772,6 +772,7 @@ class TestAdminWebSettingsAPI(unittest.TestCase):
             'id="subtab-samba"',
             'id="subtab-remote"',
             'id="subtab-webusers"',
+            'id="subtab-system"',
             'id="confirm-dialog"',
             'let authRole = "admin";',
             '--scrollbar-thumb:',

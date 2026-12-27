@@ -74,6 +74,7 @@ from app.qr_code import encode_qr_matrix, qr_matrix_to_svg
 from app.samba_manager import SambaManager
 from app.session_cli import SessionControlServer, build_session_urls, resolve_runtime_dir
 from app.ssl_manager import CertificateInfo, SslCertificateManager
+from app.system_updater import SystemUpdater
 from app.web_auth import WebUserAccount, WebUserManager
 
 logger = logging.getLogger("AlpineRecorder.RemoteProducer")
@@ -1135,6 +1136,7 @@ class RemoteProducerServer:
         on_settings_changed: Optional[Callable[[], None]] = None,
         samba_manager: Optional[SambaManager] = None,
         web_user_manager: Optional[WebUserManager] = None,
+        system_updater: Optional[SystemUpdater] = None,
         host: str = "0.0.0.0",
         port: Optional[int] = None,
         runtime_dir: Optional[Path | str] = None,
@@ -1155,6 +1157,9 @@ class RemoteProducerServer:
             etc_config_dir=config_manager.etc_config_dir,
             storage_dir=config_manager.storage_dir,
             on_persist_lbu=config_manager.trigger_lbu_commit_async,
+        )
+        self.system_updater = system_updater or SystemUpdater(
+            config_manager=config_manager,
         )
         self.host = host
         self._configured_port = (
@@ -2460,6 +2465,7 @@ class RemoteProducerServer:
             },
             "ssl": self._build_ssl_summary_dict(),
             "web_users": self.web_user_manager.list_users(),
+            "system_update": self.system_updater.get_status(),
         }
 
     def _serve_favicon(
@@ -2891,6 +2897,19 @@ class RemoteProducerServer:
                 return
             force_probe = (query.get("rescan") or ["0"])[0].strip().lower() in ("1", "true", "yes")
             self._send_json(handler, HTTPStatus.OK, self._build_admin_settings_payload(force_probe=force_probe))
+            return
+
+        if path == "/api/admin/system/update/status":
+            if not self._is_same_origin_request(handler):
+                self._send_json(handler, HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin request rejected"})
+                return
+            if self._require_admin(handler, query) is None:
+                return
+            payload = self.system_updater.get_status()
+            payload["is_recording"] = bool(
+                self.audio_engine.is_recording or self.audio_engine.is_record_paused
+            )
+            self._send_json(handler, HTTPStatus.OK, payload)
             return
 
         if path == "/api/qr.svg":
@@ -3766,6 +3785,58 @@ class RemoteProducerServer:
             )
             return
 
+        if path == "/api/admin/system/update/config":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            repo_path = str(data.get("repo_path") or "")
+            ok, msg, _resolved = self.system_updater.set_repo_path(repo_path)
+            self._send_json(
+                handler,
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "system_update": self.system_updater.get_status(),
+                },
+            )
+            return
+
+        if path == "/api/admin/system/update/check":
+            if self._require_admin(handler, query) is None:
+                return
+            su = self.system_updater.check_for_updates()
+            chk = (su.get("repo") or {}).get("last_check") or {}
+            self._send_json(
+                handler,
+                HTTPStatus.OK,
+                {
+                    "ok": bool(chk.get("ok", False)),
+                    "message": str(chk.get("message") or ""),
+                    "error": str(chk.get("error") or ""),
+                    "system_update": su,
+                },
+            )
+            return
+
+        if path == "/api/admin/system/update/run":
+            if self._require_admin(handler, query) is None:
+                return
+            is_rec = bool(self.audio_engine.is_recording or self.audio_engine.is_record_paused)
+            ok, msg, code, su = self.system_updater.start_update(is_recording=is_rec)
+            self._send_json(
+                handler,
+                HTTPStatus(code),
+                {
+                    "ok": ok,
+                    "message": msg if ok else "",
+                    "error": "" if ok else msg,
+                    "system_update": su,
+                },
+            )
+            return
+
         self._send_json(handler, HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def _send_json(
@@ -4017,7 +4088,8 @@ class RemoteProducerServer:
 }}
 .rte-editor,
 .table-wrapper.files-table-wrapper,
-.user-list {{
+.user-list,
+.update-log-box {{
   scrollbar-width: auto;
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
   scrollbar-gutter: stable;
@@ -4026,7 +4098,8 @@ class RemoteProducerServer:
   :root,
   .rte-editor,
   .table-wrapper.files-table-wrapper,
-  .user-list {{
+  .user-list,
+  .update-log-box {{
     --scrollbar-thumb: #F0F6FC;
     --scrollbar-track: #090C10;
   }}
@@ -4035,13 +4108,15 @@ class RemoteProducerServer:
   :root,
   .rte-editor,
   .table-wrapper.files-table-wrapper,
-  .user-list {{
+  .user-list,
+  .update-log-box {{
     scrollbar-width: auto;
   }}
   :root::-webkit-scrollbar,
   .rte-editor::-webkit-scrollbar,
   .table-wrapper.files-table-wrapper::-webkit-scrollbar,
-  .user-list::-webkit-scrollbar {{
+  .user-list::-webkit-scrollbar,
+  .update-log-box::-webkit-scrollbar {{
     width: 22px;
     height: 22px;
   }}
@@ -4049,7 +4124,8 @@ class RemoteProducerServer:
     :root::-webkit-scrollbar,
     .rte-editor::-webkit-scrollbar,
     .table-wrapper.files-table-wrapper::-webkit-scrollbar,
-    .user-list::-webkit-scrollbar {{
+    .user-list::-webkit-scrollbar,
+    .update-log-box::-webkit-scrollbar {{
       width: 28px;
       height: 28px;
     }}
@@ -4057,13 +4133,15 @@ class RemoteProducerServer:
   :root::-webkit-scrollbar-track,
   .rte-editor::-webkit-scrollbar-track,
   .table-wrapper.files-table-wrapper::-webkit-scrollbar-track,
-  .user-list::-webkit-scrollbar-track {{
+  .user-list::-webkit-scrollbar-track,
+  .update-log-box::-webkit-scrollbar-track {{
     background: var(--scrollbar-track);
   }}
   :root::-webkit-scrollbar-thumb,
   .rte-editor::-webkit-scrollbar-thumb,
   .table-wrapper.files-table-wrapper::-webkit-scrollbar-thumb,
-  .user-list::-webkit-scrollbar-thumb {{
+  .user-list::-webkit-scrollbar-thumb,
+  .update-log-box::-webkit-scrollbar-thumb {{
     background: var(--scrollbar-thumb);
     border-radius: 10px;
     border: 3px solid var(--scrollbar-track);
@@ -4072,13 +4150,15 @@ class RemoteProducerServer:
   :root::-webkit-scrollbar-thumb:hover,
   .rte-editor::-webkit-scrollbar-thumb:hover,
   .table-wrapper.files-table-wrapper::-webkit-scrollbar-thumb:hover,
-  .user-list::-webkit-scrollbar-thumb:hover {{
+  .user-list::-webkit-scrollbar-thumb:hover,
+  .update-log-box::-webkit-scrollbar-thumb:hover {{
     background: #8B9BB0;
   }}
   :root::-webkit-scrollbar-thumb:active,
   .rte-editor::-webkit-scrollbar-thumb:active,
   .table-wrapper.files-table-wrapper::-webkit-scrollbar-thumb:active,
-  .user-list::-webkit-scrollbar-thumb:active {{
+  .user-list::-webkit-scrollbar-thumb:active,
+  .update-log-box::-webkit-scrollbar-thumb:active {{
     background: var(--brand-color);
   }}
 }}
@@ -4945,6 +5025,17 @@ input[type="range"].brand-slider {{
   word-break: break-word;
   margin: 0;
 }}
+.update-log-box {{
+  background: #090C10;
+  border: 1px solid #262C36;
+  border-radius: 6px;
+  color: #C9D1D9;
+  padding: 10px 12px;
+  min-height: 120px;
+  max-height: 280px;
+  overflow: auto;
+  line-height: 1.45;
+}}
 /* File Explorer Responsive & Sortable Table */
 .files-toolbar {{
   display: flex;
@@ -5621,6 +5712,7 @@ dialog.confirm-dialog p {{
           <button type="button" class="sub-tab-btn" id="subtab-samba" role="tab" aria-selected="false" aria-controls="settings-pane-samba">Samba Share</button>
           <button type="button" class="sub-tab-btn" id="subtab-remote" role="tab" aria-selected="false" aria-controls="settings-pane-remote">Remote Producer &amp; SSL</button>
           <button type="button" class="sub-tab-btn" id="subtab-webusers" role="tab" aria-selected="false" aria-controls="settings-pane-webusers">Web UI Logins</button>
+          <button type="button" class="sub-tab-btn" id="subtab-system" role="tab" aria-selected="false" aria-controls="settings-pane-system">System &amp; Updates</button>
         </nav>
 
         <!-- Sub-Tab 1: Audio & Recording Settings -->
@@ -5928,6 +6020,46 @@ dialog.confirm-dialog p {{
               </div>
               <div class="settings-feedback" id="webusers-feedback" role="status"></div>
             </div>
+          </div>
+        </div>
+
+        <!-- Sub-Tab 6: System & Software Updates -->
+        <div id="settings-pane-system" role="tabpanel" style="display:none;">
+          <div class="info-box info-warn" id="update-rec-lock-banner" style="display:none; margin-top:0; margin-bottom:12px;">
+            ⚠ Recording is currently active or paused. Software updates cannot be run until recording stops.
+          </div>
+
+          <div class="settings-subcard">
+            <h3>1. Software Update (Git Pull &amp; install.sh)</h3>
+            <p style="margin:0 0 10px; font-size:12px; color:#8B949E;">
+              Pulls the latest commits from the configured Git repository (<code>git pull --ff-only</code>) and runs <code>install.sh</code> in a detached background process so the update finishes even when the studio service restarts.
+            </p>
+            <div class="info-box mono-pre" id="admin-update-summary" style="margin-top:0; margin-bottom:10px;">Loading repository status...</div>
+            <div class="info-box info-blue mono-pre" id="admin-update-commits" style="display:none; margin-top:0; margin-bottom:10px;"></div>
+            <div class="settings-btn-group">
+              <button type="button" class="btn-subtle" id="btn-update-check">↻ Check for Updates</button>
+              <button type="button" class="btn-success" id="btn-update-run">⬇ Update Repo &amp; Run install.sh</button>
+              <button type="button" class="btn-subtle" id="btn-update-reload" style="display:none;">↻ Reload Web UI</button>
+            </div>
+            <div class="settings-feedback" id="update-feedback" role="status"></div>
+          </div>
+
+          <div class="settings-subcard" style="margin-top:14px;">
+            <h3>2. Git Repository Path</h3>
+            <div class="settings-field">
+              <label for="set-git-repo-path">Local Checkout Directory (must contain .git and install.sh; leave blank for auto-detect)</label>
+              <div class="input-row">
+                <input type="text" id="set-git-repo-path" class="text-input mono-input" placeholder="Auto-detected (e.g. /root/Alpine-Recording-Station)">
+                <button type="button" class="btn-subtle" id="btn-save-repo-path">Save Path</button>
+                <button type="button" class="btn-subtle" id="btn-reset-repo-path">Auto-Detect</button>
+              </div>
+            </div>
+            <div class="settings-feedback" id="repo-path-feedback" role="status"></div>
+          </div>
+
+          <div class="settings-subcard" style="margin-top:14px;">
+            <h3>3. Live Update Log</h3>
+            <pre id="admin-update-log" class="update-log-box mono-pre">No update log yet.</pre>
           </div>
         </div>
       </div>
@@ -7809,14 +7941,16 @@ dialog.confirm-dialog p {{
     prompter: document.getElementById("subtab-prompter"),
     samba: document.getElementById("subtab-samba"),
     remote: document.getElementById("subtab-remote"),
-    webusers: document.getElementById("subtab-webusers")
+    webusers: document.getElementById("subtab-webusers"),
+    system: document.getElementById("subtab-system")
   }};
   const settingsPanes = {{
     audio: document.getElementById("settings-pane-audio"),
     prompter: document.getElementById("settings-pane-prompter"),
     samba: document.getElementById("settings-pane-samba"),
     remote: document.getElementById("settings-pane-remote"),
-    webusers: document.getElementById("settings-pane-webusers")
+    webusers: document.getElementById("settings-pane-webusers"),
+    system: document.getElementById("settings-pane-system")
   }};
 
   // Audio & Recording elements
@@ -7898,6 +8032,24 @@ dialog.confirm-dialog p {{
   const btnWebUserPasswd = document.getElementById("btn-webuser-passwd");
   const webUsersFeedback = document.getElementById("webusers-feedback");
 
+  // System & Updates elements
+  const updateRecLockBanner = document.getElementById("update-rec-lock-banner");
+  const adminUpdateSummary = document.getElementById("admin-update-summary");
+  const adminUpdateCommits = document.getElementById("admin-update-commits");
+  const btnUpdateCheck = document.getElementById("btn-update-check");
+  const btnUpdateRun = document.getElementById("btn-update-run");
+  const btnUpdateReload = document.getElementById("btn-update-reload");
+  const updateFeedback = document.getElementById("update-feedback");
+  const setGitRepoPath = document.getElementById("set-git-repo-path");
+  const btnSaveRepoPath = document.getElementById("btn-save-repo-path");
+  const btnResetRepoPath = document.getElementById("btn-reset-repo-path");
+  const repoPathFeedback = document.getElementById("repo-path-feedback");
+  const adminUpdateLog = document.getElementById("admin-update-log");
+  let updatePollTimer = null;
+  let lastUpdateJobState = "idle";
+  let updateCheckBusy = false;
+  let updateRunLocked = false;
+
   function syncWebUserDownloadCheckbox() {{
     if (!webUserRoleSelect || !webUserAllowDownloads) return;
     if (webUserRoleSelect.value === "admin") {{
@@ -7976,9 +8128,14 @@ dialog.confirm-dialog p {{
   }});
 
   function updateAudioRecordingLockUi(locked) {{
-    if (!audioRecLockBanner || !btnSaveAudioSettings) return;
-    audioRecLockBanner.style.display = locked ? "block" : "none";
-    btnSaveAudioSettings.disabled = Boolean(locked);
+    if (audioRecLockBanner && btnSaveAudioSettings) {{
+      audioRecLockBanner.style.display = locked ? "block" : "none";
+      btnSaveAudioSettings.disabled = Boolean(locked);
+    }}
+    if (updateRecLockBanner && btnUpdateRun) {{
+      updateRecLockBanner.style.display = locked ? "block" : "none";
+      btnUpdateRun.disabled = Boolean(locked || updateRunLocked || lastUpdateJobState === "running");
+    }}
   }}
 
   function formatDurationLabel(sec, defaultSec) {{
@@ -8299,11 +8456,12 @@ dialog.confirm-dialog p {{
     setPrompterScrollMode.value = ps.prompter_scroll_mode === "autoscroll" ? "autoscroll" : "direct";
     setPrompterSpeed.value = String(Math.round(Number(ps.prompter_autoscroll_speed || 45)));
 
-    // Samba, Remote Producer, SSL, Web Users
+    // Samba, Remote Producer, SSL, Web Users, System Updates
     renderSambaUsersList((data.samba && data.samba.users) || []);
     renderRemoteSection(data.remote_producer);
     renderSslSummary(data.ssl);
     renderWebUsersList(data.web_users || []);
+    renderSystemUpdateUi(data.system_update);
   }}
 
   async function loadAdminSettings(rescanHardware) {{
@@ -8660,6 +8818,228 @@ dialog.confirm-dialog p {{
       setSettingsFeedback(webUsersFeedback, "Network error removing account.", true);
     }}
   }});
+
+  // System & Updates handlers
+  function stopUpdatePolling() {{
+    if (updatePollTimer) {{
+      clearInterval(updatePollTimer);
+      updatePollTimer = null;
+    }}
+  }}
+
+  function startUpdatePolling() {{
+    if (updatePollTimer) return;
+    updatePollTimer = setInterval(pollSystemUpdateStatus, 1500);
+  }}
+
+  function renderSystemUpdateUi(su) {{
+    if (!su || !adminUpdateSummary) return;
+    const repo = su.repo || {{}};
+    const job = su.job || {{}};
+    const jobState = String(job.state || "idle");
+    const wasRunning = lastUpdateJobState === "running";
+    lastUpdateJobState = jobState;
+
+    if (document.activeElement !== setGitRepoPath) {{
+      setGitRepoPath.value = repo.configured_path || "";
+    }}
+
+    const lines = [];
+    if (!repo.git_available) {{
+      lines.push("Status: ⚠ git binary not found on this system");
+    }} else if (!repo.repo_valid) {{
+      lines.push("Status: ⚠ Repository not configured / invalid");
+      if (repo.repo_error) lines.push("Details: " + repo.repo_error);
+    }} else {{
+      const dirtyWarn = repo.dirty ? ("  |  ⚠ Uncommitted changes: " + (repo.dirty_files || []).join(", ")) : "  |  Working tree clean";
+      lines.push("Repository: " + (repo.repo_path || "--"));
+      lines.push("Branch: " + (repo.branch || "unknown") + "  |  Commit: " + (repo.commit_hash || "unknown") + dirtyWarn);
+      if (repo.commit_subject) lines.push("Latest: " + repo.commit_subject);
+      if (repo.remote_url) lines.push("Remote: " + repo.remote_url);
+      if (repo.last_check) {{
+        const chk = repo.last_check;
+        lines.push("Remote Check: " + (chk.ok ? (chk.message || "Checked") : ("⚠ " + (chk.error || "Check failed"))));
+      }}
+    }}
+    if (jobState && jobState !== "idle") {{
+      const labelMap = {{
+        running: "↻ Updating (" + (job.step || "running") + ")",
+        succeeded: "✓ Update Succeeded",
+        failed: "⚠ Update Failed"
+      }};
+      lines.push("Last Update: " + (labelMap[jobState] || jobState) + (job.message ? " — " + job.message : ""));
+    }}
+    adminUpdateSummary.textContent = lines.join("\\n");
+    if (jobState === "failed" || !repo.git_available || !repo.repo_valid || repo.dirty) {{
+      adminUpdateSummary.className = "info-box mono-pre " + (jobState === "failed" || !repo.git_available || !repo.repo_valid ? "info-err" : "info-warn");
+    }} else if (jobState === "running") {{
+      adminUpdateSummary.className = "info-box mono-pre info-blue";
+    }} else if (jobState === "succeeded" || (repo.last_check && repo.last_check.ok && repo.last_check.up_to_date)) {{
+      adminUpdateSummary.className = "info-box mono-pre info-ok";
+    }} else {{
+      adminUpdateSummary.className = "info-box mono-pre";
+    }}
+
+    const incoming = (repo.last_check && Array.isArray(repo.last_check.incoming_commits)) ? repo.last_check.incoming_commits : [];
+    if (incoming.length > 0) {{
+      adminUpdateCommits.textContent = "Incoming commits:\\n" + incoming.join("\\n");
+      adminUpdateCommits.style.display = "block";
+    }} else {{
+      adminUpdateCommits.style.display = "none";
+      adminUpdateCommits.textContent = "";
+    }}
+
+    updateRunLocked = (!repo.git_available || !repo.repo_valid || !repo.sh_available || Boolean(repo.dirty));
+    if (btnUpdateCheck) {{
+      btnUpdateCheck.disabled = Boolean(updateCheckBusy || jobState === "running" || !repo.git_available || !repo.repo_valid);
+    }}
+    if (btnUpdateRun) {{
+      btnUpdateRun.disabled = Boolean(latestIsRecording || latestIsRecordPaused || updateRunLocked || jobState === "running");
+    }}
+    if (btnUpdateReload) {{
+      btnUpdateReload.style.display = (jobState === "succeeded") ? "inline-block" : "none";
+    }}
+
+    if (adminUpdateLog) {{
+      const logTxt = String(job.log_tail || "").trim();
+      const shouldStickBottom = (adminUpdateLog.scrollHeight - adminUpdateLog.scrollTop - adminUpdateLog.clientHeight) < 40;
+      adminUpdateLog.textContent = logTxt || "No update log yet.";
+      if (jobState === "running" || shouldStickBottom) {{
+        adminUpdateLog.scrollTop = adminUpdateLog.scrollHeight;
+      }}
+    }}
+
+    if (jobState === "running") {{
+      setSettingsFeedback(updateFeedback, "↻ " + (job.message || "Update running..."), false);
+      startUpdatePolling();
+    }} else if (wasRunning) {{
+      stopUpdatePolling();
+      if (jobState === "succeeded") {{
+        setSettingsFeedback(updateFeedback, "✓ " + (job.message || "Update completed successfully."), false);
+        loadAdminSettings(false);
+      }} else if (jobState === "failed") {{
+        setSettingsFeedback(updateFeedback, "⚠ " + (job.message || "Update failed."), true);
+      }}
+    }}
+  }}
+
+  async function pollSystemUpdateStatus() {{
+    if (!isAdminUser()) {{
+      stopUpdatePolling();
+      return;
+    }}
+    try {{
+      const r = await fetch("/api/admin/system/update/status", {{ cache: "no-store" }});
+      if (r.status === 401 || r.status === 403) {{
+        stopUpdatePolling();
+        return;
+      }}
+      const d = await r.json();
+      if (r.ok && d.ok) {{
+        if (d.is_recording !== undefined) {{
+          updateAudioRecordingLockUi(Boolean(d.is_recording));
+        }}
+        renderSystemUpdateUi(d);
+      }}
+    }} catch (_e) {{
+      if (lastUpdateJobState === "running") {{
+        setSettingsFeedback(updateFeedback, "↻ Studio service is restarting after install.sh — waiting to reconnect...", false);
+      }}
+    }}
+  }}
+
+  if (btnUpdateCheck) {{
+    btnUpdateCheck.addEventListener("click", async function() {{
+      updateCheckBusy = true;
+      btnUpdateCheck.disabled = true;
+      setSettingsFeedback(updateFeedback, "↻ Checking remote Git repository for updates...", false);
+      try {{
+        const r = await fetch("/api/admin/system/update/check", {{ method: "POST" }});
+        const d = await r.json();
+        if (d.system_update) {{
+          renderSystemUpdateUi(d.system_update);
+        }}
+        setSettingsFeedback(
+          updateFeedback,
+          d.ok ? ("✓ " + (d.message || "Update check complete.")) : (d.error || "Update check failed."),
+          !d.ok
+        );
+      }} catch (_e) {{
+        setSettingsFeedback(updateFeedback, "Network error checking for updates.", true);
+      }} finally {{
+        updateCheckBusy = false;
+        if (btnUpdateCheck) btnUpdateCheck.disabled = (lastUpdateJobState === "running");
+      }}
+    }});
+  }}
+
+  if (btnUpdateRun) {{
+    btnUpdateRun.addEventListener("click", async function() {{
+      const confirmed = await showConfirmModal(
+        "Update Repository & Run install.sh",
+        "This will run git pull --ff-only and execute install.sh as a detached background task. The studio kiosk and Web UI will briefly restart when install.sh completes. Continue?",
+        "Update Now"
+      );
+      if (!confirmed) return;
+      btnUpdateRun.disabled = true;
+      setSettingsFeedback(updateFeedback, "↻ Starting Git update and install.sh...", false);
+      try {{
+        const r = await fetch("/api/admin/system/update/run", {{ method: "POST" }});
+        const d = await r.json();
+        if (d.system_update) {{
+          renderSystemUpdateUi(d.system_update);
+        }}
+        if (r.ok && d.ok) {{
+          setSettingsFeedback(updateFeedback, "↻ " + (d.message || "Update started..."), false);
+          startUpdatePolling();
+        }} else {{
+          setSettingsFeedback(updateFeedback, d.error || "Could not start update.", true);
+        }}
+      }} catch (_e) {{
+        setSettingsFeedback(updateFeedback, "Network error starting update.", true);
+      }}
+    }});
+  }}
+
+  if (btnUpdateReload) {{
+    btnUpdateReload.addEventListener("click", function() {{
+      window.location.reload();
+    }});
+  }}
+
+  async function saveRepoPath(nextPath) {{
+    setSettingsFeedback(repoPathFeedback, "", false);
+    try {{
+      const r = await fetch("/api/admin/system/update/config", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ repo_path: nextPath }})
+      }});
+      const d = await r.json();
+      if (d.system_update) {{
+        renderSystemUpdateUi(d.system_update);
+      }}
+      setSettingsFeedback(
+        repoPathFeedback,
+        d.ok ? ("✓ " + (d.message || "Repository path saved.")) : (d.error || "Could not save path."),
+        !d.ok
+      );
+    }} catch (_e) {{
+      setSettingsFeedback(repoPathFeedback, "Network error saving repository path.", true);
+    }}
+  }}
+
+  if (btnSaveRepoPath) {{
+    btnSaveRepoPath.addEventListener("click", function() {{
+      saveRepoPath((setGitRepoPath.value || "").trim());
+    }});
+  }}
+  if (btnResetRepoPath) {{
+    btnResetRepoPath.addEventListener("click", function() {{
+      setGitRepoPath.value = "";
+      saveRepoPath("");
+    }});
+  }}
 
   showView(isAuthenticated);
   if (!isAuthenticated) {{

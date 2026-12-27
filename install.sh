@@ -127,6 +127,7 @@ BASE_PKGS="
     iproute2
     openssl
     ca-certificates
+    git
 "
 
 ARCH_PKGS=""
@@ -302,6 +303,7 @@ if command -v python3 >/dev/null 2>&1; then
         "${APP_DEST}/app/web_auth.py" \
         "${APP_DEST}/app/session_cli.py" \
         "${APP_DEST}/app/sayodevice_led.py" \
+        "${APP_DEST}/app/system_updater.py" \
         "${APP_DEST}/app/ui/main_window.py" \
         "${APP_DEST}/app/ui/file_manager_dialog.py" \
         "${APP_DEST}/app/ui/prompter_dialog.py" \
@@ -345,6 +347,19 @@ cm.settings.remote_producer_enabled = ('${REMOTE_PRODUCER_MODE}' == 'true')
 cm.save()
 " 2>/dev/null || true
         log_ok "Remote Producer HTTPS server default updated to: ${REMOTE_PRODUCER_MODE}"
+    fi
+
+    if [ -d "${SCRIPT_DIR}/.git" ] || [ -f "${SCRIPT_DIR}/.git" ]; then
+        ARS_INSTALL_REPO_DIR="${SCRIPT_DIR}" PYTHONPATH="${APP_DEST}" python3 -c "
+import os
+from app.config_manager import ConfigManager
+repo = os.environ.get('ARS_INSTALL_REPO_DIR', '').strip()
+if repo:
+    cm = ConfigManager(storage_dir='${STORAGE_DIR}', etc_config_dir='${ETC_CONFIG_DIR}')
+    cm.settings.git_repo_path = repo
+    cm.save()
+" 2>/dev/null || true
+        log_ok "Recorded Git repository path for UI updates: ${SCRIPT_DIR}"
     fi
 fi
 
@@ -458,6 +473,7 @@ if command -v lbu >/dev/null 2>&1; then
     lbu include "${APP_DEST}/app/web_auth.py" 2>/dev/null || true
     lbu include "${APP_DEST}/app/session_cli.py" 2>/dev/null || true
     lbu include "${APP_DEST}/app/sayodevice_led.py" 2>/dev/null || true
+    lbu include "${APP_DEST}/app/system_updater.py" 2>/dev/null || true
     lbu include "${APP_DEST}/app/ui/file_manager_dialog.py" 2>/dev/null || true
     lbu include "${APP_DEST}/app/ui/prompter_dialog.py" 2>/dev/null || true
     lbu include "${APP_DEST}/app/ui/remote_producer_dialog.py" 2>/dev/null || true

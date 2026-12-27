@@ -56,6 +56,7 @@ from app.network_info import (
 from app.remote_producer import RemoteProducerServer
 from app.samba_manager import SambaManager
 from app.sayodevice_led import SayoDeviceLedController
+from app.system_updater import SystemUpdater
 from app.ui.file_manager_dialog import (
     DeleteFileConfirmDialog,
     StorageFileManagerDialog,
@@ -932,6 +933,7 @@ class MainWindow(QMainWindow):
         self.config_manager = config_manager
         self.audio_engine = audio_engine
         self.samba_manager = samba_manager
+        self.system_updater = SystemUpdater(config_manager=self.config_manager)
         self._fullscreen_requested = fullscreen
         self.sayo_led_controller = (
             sayo_led_controller
@@ -951,6 +953,7 @@ class MainWindow(QMainWindow):
             self.remote_producer_server.on_script_updated = self._on_remote_script_updated_threadsafe
             self.remote_producer_server.on_settings_changed = self._on_remote_settings_changed_threadsafe
             self.remote_producer_server.samba_manager = self.samba_manager
+            self.remote_producer_server.system_updater = self.system_updater
         else:
             self.remote_producer_server = RemoteProducerServer(
                 audio_engine=self.audio_engine,
@@ -961,6 +964,7 @@ class MainWindow(QMainWindow):
                 on_script_updated=self._on_remote_script_updated_threadsafe,
                 on_settings_changed=self._on_remote_settings_changed_threadsafe,
                 samba_manager=self.samba_manager,
+                system_updater=self.system_updater,
             )
             if getattr(self.config_manager.settings, "remote_producer_enabled", False):
                 self.remote_producer_server.start(
@@ -2503,6 +2507,7 @@ class MainWindow(QMainWindow):
             config_manager=self.config_manager,
             audio_engine=self.audio_engine,
             samba_manager=self.samba_manager,
+            system_updater=self.system_updater,
             parent=self,
         )
         if dlg.exec():
