@@ -3099,6 +3099,346 @@ class TestTakeNumberingAndRemoteProjectRename(unittest.TestCase):
             finally:
                 ae._is_recording = False
 
+    def test_script_tab_follows_active_project_and_holds_manual_selection(self) -> None:
+        import json
+        import shutil
+        import subprocess
+        from app.remote_producer import RemoteProducerServer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cm = ConfigManager(storage_dir=str(base / "storage"), etc_config_dir=str(base / "etc"))
+            cm.settings.project_name = "Chapter One"
+            cm.save()
+            ae = AudioEngine()
+            srv = RemoteProducerServer(audio_engine=ae, config_manager=cm)
+
+            # 1. Status snapshot exposes canonical sanitized folder alongside display name
+            snap = srv.build_status_snapshot()
+            self.assertEqual(snap["project_name"], "Chapter One")
+            self.assertEqual(snap["active_project_folder"], "Chapter_One")
+
+            # 2. Unauthenticated HTML does not leak project name or canonical folder
+            html_unauth = srv._render_producer_html(csp_nonce="testnonce", authenticated=False)
+            self.assertNotIn("Chapter One", html_unauth)
+            self.assertNotIn("Chapter_One", html_unauth)
+
+            # 3. Authenticated admin HTML exposes canonical folder and active-project sync helper
+            html_auth = srv._render_producer_html(
+                csp_nonce="testnonce",
+                authenticated=True,
+                auth_kind="local",
+                auth_user="admin",
+                auth_role="admin",
+                can_download_files=True,
+            )
+            self.assertIn('let latestActiveProjectFolder = "Chapter_One";', html_auth)
+            self.assertIn("function handleActiveProjectUpdate(", html_auth)
+            self.assertIn("let scriptLoadSeq = 0;", html_auth)
+
+            node_bin = shutil.which("node")
+            if not node_bin:
+                return
+
+            m = re.search(r'<script nonce="testnonce">\n(.*?)\n</script>', html_auth, re.S)
+            self.assertIsNotNone(m)
+            js_code = m.group(1)
+
+            js_file = base / "producer_ui.js"
+            js_file.write_text(js_code, encoding="utf-8")
+
+            # Syntax check extracted inline script
+            chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(chk.returncode, 0, f"JS syntax check failed:\n{chk.stderr}")
+
+            # Behavioral test in minimal Node DOM/WS/fetch harness
+            harness_code = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const jsPath = process.argv[2];
+const code = fs.readFileSync(jsPath, "utf8");
+
+function makeElement(id, tag = "div") {
+  const el = {
+    id,
+    tagName: tag.toUpperCase(),
+    style: {},
+    dataset: {},
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    checked: false,
+    disabled: false,
+    isContentEditable: false,
+    className: "",
+    children: [],
+    listeners: {},
+    attrs: {},
+    options: [],
+    classList: { contains: () => false, add() {}, remove() {} },
+    addEventListener(ev, fn) {
+      (this.listeners[ev] = this.listeners[ev] || []).push(fn);
+    },
+    dispatch(ev, extra) {
+      for (const fn of this.listeners[ev] || []) {
+        fn(Object.assign({ target: this, preventDefault() {} }, extra || {}));
+      }
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] || null; },
+    appendChild(child) {
+      this.children.push(child);
+      if (this.tagName === "SELECT" && child.tagName === "OPTION") {
+        this.options.push(child);
+        if (!this.value) this.value = child.value;
+      }
+      return child;
+    },
+    focus() {},
+    select() {},
+    setPointerCapture() {},
+    releasePointerCapture() {},
+    getContext() {
+      return { fillStyle: "", font: "", fillRect() {}, fillText() {} };
+    },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+    removeAttribute() {},
+    pause() {},
+    load() {},
+    play() { return Promise.resolve(); },
+    tHead: { rows: [{ cells: [] }], querySelectorAll() { return []; } },
+    rows: [],
+  };
+  Object.defineProperty(el, "innerHTML", {
+    get() { return this._innerHTML || ""; },
+    set(v) {
+      this._innerHTML = String(v);
+      if (this.tagName === "SELECT" && v === "") {
+        this.children = [];
+        this.options = [];
+      }
+    },
+  });
+  return el;
+}
+
+const elements = new Map();
+function getEl(id) {
+  if (!elements.has(id)) {
+    const tag = id.includes("select") ? "select" : (id.includes("tbody") ? "tbody" : (id.includes("input") ? "input" : "div"));
+    elements.set(id, makeElement(id, tag));
+  }
+  return elements.get(id);
+}
+
+let activeProject = "Chapter_One";
+let projectsList = [
+  { project_name: "Chapter_One", recording_count: 1, other_file_count: 0, total_size_bytes: 100, formatted_size: "100 B", is_active_project: true, has_script: true },
+  { project_name: "Chapter_Two", recording_count: 0, other_file_count: 0, total_size_bytes: 0, formatted_size: "0 B", is_active_project: false, has_script: true },
+  { project_name: "Chapter_Three", recording_count: 0, other_file_count: 0, total_size_bytes: 0, formatted_size: "0 B", is_active_project: false, has_script: true },
+];
+const scripts = {
+  Chapter_One: "<p>Script 1</p>",
+  Chapter_Two: "<p>Script 2</p>",
+  Chapter_Three: "<p>Script 3</p>",
+};
+const fetchLog = [];
+let activeWs = null;
+
+class FakeWebSocket {
+  static OPEN = 1;
+  static CONNECTING = 0;
+  constructor() {
+    this.readyState = 1;
+    activeWs = this;
+  }
+  send() {}
+  close() { this.readyState = 3; }
+}
+
+async function fakeFetch(url, opts) {
+  fetchLog.push({ url, method: (opts && opts.method) || "GET" });
+  const body = opts && opts.body ? JSON.parse(opts.body) : {};
+  if (url === "/api/projects") {
+    if (opts && opts.method === "POST") {
+      const name = body.project_name;
+      projectsList.push({ project_name: name, recording_count: 0, other_file_count: 0, total_size_bytes: 0, formatted_size: "0 B", is_active_project: Boolean(body.set_active), has_script: false });
+      scripts[name] = "<p>New</p>";
+      if (body.set_active) {
+        activeProject = name;
+        projectsList.forEach(p => p.is_active_project = (p.project_name === activeProject));
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, project_name: name, active_project: activeProject }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, active_project: activeProject, is_recording: false, projects: projectsList.map(p => ({ ...p, is_active_project: p.project_name === activeProject })) }) };
+  }
+  if (url === "/api/projects/select") {
+    activeProject = body.project_name;
+    projectsList.forEach(p => p.is_active_project = (p.project_name === activeProject));
+    return { ok: true, status: 200, json: async () => ({ ok: true, project_name: activeProject }) };
+  }
+  if (url.startsWith("/api/script?project=")) {
+    const p = decodeURIComponent(url.split("=")[1]);
+    return { ok: true, status: 200, json: async () => ({ ok: true, project_name: p, html: scripts[p] || "" }) };
+  }
+  return { ok: true, status: 200, json: async () => ({ ok: true }) };
+}
+
+const sandbox = {
+  console,
+  window: {
+    location: { search: "", pathname: "/", protocol: "https:", host: "127.0.0.1:8443" },
+    history: { replaceState() {} },
+    addEventListener() {},
+    prompt: () => null,
+    confirm: () => true,
+  },
+  document: {
+    title: "",
+    activeElement: null,
+    body: { addEventListener() {} },
+    getElementById: getEl,
+    createElement: (tag) => makeElement("", tag),
+    querySelectorAll: () => [],
+    execCommand() {},
+  },
+  navigator: {},
+  performance: { now: () => 1000 },
+  Intl,
+  WebSocket: FakeWebSocket,
+  HTMLButtonElement: function() {},
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval() {},
+  setTimeout: () => 1,
+  clearTimeout() {},
+  requestAnimationFrame: () => 1,
+  encodeURIComponent,
+  parseInt,
+  parseFloat,
+  Number,
+  Boolean,
+  String,
+  Array,
+  Object,
+  JSON,
+  Date,
+  Math,
+};
+
+vm.runInNewContext(code, sandbox);
+
+function flush() {
+  return new Promise(r => setImmediate(() => setImmediate(r)));
+}
+
+function sendWsState(displayName, folderName) {
+  activeWs.onmessage({
+    data: JSON.stringify({
+      type: "state",
+      session_id: "ARS-TEST",
+      project_name: displayName,
+      active_project_folder: folderName,
+      is_recording: false,
+      is_record_paused: false,
+      is_auto_paused: false,
+      is_playing: false,
+      studio_mode: true,
+      sample_rate: 48000,
+      bit_depth: 24,
+      channels: 2,
+      talkback_active: false,
+      local_talkback_active: false,
+      remote_talkback_active: false,
+      talent_mic_live: true,
+      allow_project_rename: true,
+      vu: { rms_db: -60, peak_db: -60, peak_hold_db: -60, clipped: false, channel_peaks: [-60, -60], channel_rms: [-60, -60], channel_peak_holds: [-60, -60] },
+    }),
+  });
+}
+
+(async () => {
+  await flush();
+  const sel = getEl("script-project-select");
+  const editor = getEl("script-editor");
+  const tabScript = getEl("nav-tab-script");
+  const tabConsole = getEl("nav-tab-console");
+
+  // 1. Initial default matches active project
+  assert.strictEqual(sel.value, "Chapter_One");
+  tabScript.dispatch("click");
+  await flush();
+  assert.strictEqual(sel.value, "Chapter_One");
+  assert.strictEqual(editor.innerHTML, "<p>Script 1</p>");
+
+  // 2. Repeated WS state frames with unchanged active project (display name has spaces) do not override manual selection
+  sel.value = "Chapter_Two";
+  sel.dispatch("change");
+  await flush();
+  assert.strictEqual(sel.value, "Chapter_Two");
+  assert.strictEqual(editor.innerHTML, "<p>Script 2</p>");
+
+  sendWsState("Chapter One", "Chapter_One");
+  sendWsState("Chapter One", "Chapter_One");
+  await flush();
+  assert.strictEqual(sel.value, "Chapter_Two");
+  assert.strictEqual(editor.innerHTML, "<p>Script 2</p>");
+
+  // Switching away and back preserves manual selection while active project is unchanged
+  tabConsole.dispatch("click");
+  await flush();
+  tabScript.dispatch("click");
+  await flush();
+  assert.strictEqual(sel.value, "Chapter_Two");
+
+  // 3. Active project change via WS state switches prompt tab & reloads script
+  activeProject = "Chapter_Three";
+  sendWsState("Chapter Three", "Chapter_Three");
+  await flush();
+  assert.strictEqual(sel.value, "Chapter_Three");
+  assert.strictEqual(editor.innerHTML, "<p>Script 3</p>");
+
+  // 4. Manual selection after change holds again across non-active project creation
+  sel.value = "Chapter_Two";
+  sel.dispatch("change");
+  await flush();
+  assert.strictEqual(sel.value, "Chapter_Two");
+
+  getEl("new-project-name").value = "Extra_Draft";
+  getEl("btn-create-project").dispatch("click");
+  await flush();
+  assert.strictEqual(sel.value, "Chapter_Two");
+  assert.strictEqual(editor.innerHTML, "<p>Script 2</p>");
+
+  // 5. Creating & activating a new project follows the new active project
+  getEl("new-project-name").value = "Live_Spot";
+  getEl("btn-create-activate-project").dispatch("click");
+  await flush();
+  assert.strictEqual(sel.value, "Live_Spot");
+  assert.strictEqual(editor.innerHTML, "<p>New</p>");
+
+  console.log("JS_BEHAVIOR_OK");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+            run_res = subprocess.run(
+                [node_bin, "-e", harness_code, str(js_file)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(
+                run_res.returncode,
+                0,
+                f"JS behavioral test failed:\nSTDOUT: {run_res.stdout}\nSTDERR: {run_res.stderr}",
+            )
+            self.assertIn("JS_BEHAVIOR_OK", run_res.stdout)
+
 
 class TestRemoteProducerSecurityAndFail2Ban(unittest.TestCase):
     def test_login_rate_limiter_sliding_window_escalation_eviction_and_global_breaker(self) -> None:

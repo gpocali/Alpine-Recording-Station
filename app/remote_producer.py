@@ -1843,10 +1843,13 @@ class RemoteProducerServer:
                 overall_rms_db = -60.0
                 overall_hold_db = -60.0
 
+        raw_project_name = str(extra.get("project_name", settings.project_name or "Session") or "Session")
+
         return {
             "type": "state",
             "session_id": self.session.session_id,
-            "project_name": extra.get("project_name", settings.project_name or "Session"),
+            "project_name": raw_project_name,
+            "active_project_folder": sanitize_project_name(raw_project_name),
             "state": state_code,
             "is_recording": bool(self.audio_engine.is_recording),
             "is_record_paused": bool(self.audio_engine.is_record_paused),
@@ -4041,6 +4044,7 @@ class RemoteProducerServer:
     ) -> str:
         session_id = self.session.session_id
         project_name = self.config_manager.settings.project_name or "Session"
+        active_project_folder = sanitize_project_name(project_name)
         auth_str = "true" if authenticated else "false"
         can_download_str = "true" if (authenticated and can_download_files) else "false"
         has_local_users_str = "true" if self.web_user_manager.has_users() else "false"
@@ -4049,6 +4053,7 @@ class RemoteProducerServer:
         safe_hdr_session = html_escape(session_id) if authenticated else "Auth Required"
         safe_hdr_project = html_escape(project_name) if authenticated else "--"
         safe_js_project = json.dumps(project_name if authenticated else "").replace("</", "<\\/")
+        safe_js_active_project_folder = json.dumps(active_project_folder if authenticated else "").replace("</", "<\\/")
         safe_js_auth_kind = json.dumps(auth_kind if authenticated else "").replace("</", "<\\/")
         safe_js_auth_user = json.dumps(auth_user if authenticated else "").replace("</", "<\\/")
         safe_js_auth_role = json.dumps(auth_role if authenticated else "").replace("</", "<\\/")
@@ -6095,6 +6100,7 @@ dialog.confirm-dialog p {{
   let lockoutUntilMs = 0;
   let activeNavTab = "console";
   let editingScriptProject = "";
+  let scriptLoadSeq = 0;
   let cachedProjects = [];
 
   // Immediately strip sensitive URL query parameters (e.g. ?token= or ?session=) from browser bar/history
@@ -6144,6 +6150,7 @@ dialog.confirm-dialog p {{
   let latestPressToneSec = 1.0;
   let latestReleaseToneSec = 0.5;
   let latestProjectName = {safe_js_project};
+  let latestActiveProjectFolder = {safe_js_active_project_folder};
   let latestAllowProjectRename = false;
   let lastObservedLocalTbActive = null;
   let activeToneOsc = null;
@@ -6326,7 +6333,7 @@ dialog.confirm-dialog p {{
     navTabSettings.className = isSettings ? "tab-btn active" : "tab-btn";
     navTabSettings.setAttribute("aria-selected", isSettings ? "true" : "false");
     if (isScript) {{
-      loadScriptForProject(editingScriptProject || latestProjectName || "");
+      loadScriptForProject(editingScriptProject || latestActiveProjectFolder || latestProjectName || "");
     }} else if (isProjects && authKind === "local") {{
       refreshProjectsList();
     }} else if (isFiles && canDownloadFiles) {{
@@ -6362,6 +6369,10 @@ dialog.confirm-dialog p {{
       authUser = "";
       authRole = "";
       canDownloadFiles = false;
+      editingScriptProject = "";
+      latestProjectName = "";
+      latestActiveProjectFolder = "";
+      cachedProjects = [];
       closeFileAudioPreview();
       loginView.style.display = "block";
       consoleView.style.display = "none";
@@ -6950,8 +6961,7 @@ dialog.confirm-dialog p {{
     }}
     if (msg.type === "project_rename_result") {{
       if (msg.ok) {{
-        latestProjectName = msg.project_name || latestProjectName;
-        hdrProject.textContent = "Project: " + (latestProjectName || "Default");
+        handleActiveProjectUpdate(msg.project_name, msg.project_name);
         closeProjectEditBar();
       }} else {{
         projectEditFeedback.textContent = msg.error || "Could not update project name.";
@@ -6990,9 +7000,10 @@ dialog.confirm-dialog p {{
     refreshMicAndTalkbackUi();
 
     hdrSession.textContent = "Session: " + (msg.session_id || "--");
-    const prevProjectName = latestProjectName;
-    latestProjectName = msg.project_name || "Default";
-    hdrProject.textContent = "Project: " + latestProjectName;
+    const prevProjectFolder = latestActiveProjectFolder;
+    const nextDisplayProj = msg.project_name || "Default";
+    const nextFolderProj = msg.active_project_folder || nextDisplayProj;
+    const projectChanged = handleActiveProjectUpdate(nextDisplayProj, nextFolderProj);
     if (authKind === "session" && msg.allow_guest_downloads !== undefined) {{
       const nextGuestDl = Boolean(msg.allow_guest_downloads);
       if (nextGuestDl !== canDownloadFiles) {{
@@ -7003,8 +7014,8 @@ dialog.confirm-dialog p {{
           switchNavTab("console");
         }}
       }}
-      if (canDownloadFiles && activeNavTab === "files" && prevProjectName && prevProjectName !== latestProjectName) {{
-        currentFilesPath = latestProjectName;
+      if (canDownloadFiles && activeNavTab === "files" && prevProjectFolder && projectChanged) {{
+        currentFilesPath = latestActiveProjectFolder;
         loadFilesDirectory(currentFilesPath);
       }}
     }}
@@ -7261,8 +7272,42 @@ dialog.confirm-dialog p {{
   // ------------------------------------------------------------------
   // Rich-Text Script Editor & Standing Projects Management
   // ------------------------------------------------------------------
+  function handleActiveProjectUpdate(displayName, folderName, options) {{
+    const opts = options || {{}};
+    const nextDisplay = (displayName || "").trim();
+    const nextFolder = (folderName || nextDisplay || "").trim();
+    if (!nextFolder) return false;
+
+    const prevFolder = latestActiveProjectFolder;
+    const changed = nextFolder !== prevFolder;
+
+    if (nextDisplay) {{
+      latestProjectName = nextDisplay;
+    }} else if (changed || !latestProjectName) {{
+      latestProjectName = nextFolder;
+    }}
+    latestActiveProjectFolder = nextFolder;
+    hdrProject.textContent = "Project: " + (latestProjectName || latestActiveProjectFolder || "Default");
+
+    if (changed) {{
+      editingScriptProject = latestActiveProjectFolder;
+      populateScriptProjectSelect();
+      if (activeNavTab === "script") {{
+        loadScriptForProject(latestActiveProjectFolder);
+      }}
+      if (prevFolder && authKind === "local" && !opts.skipProjectsRefresh) {{
+        refreshProjectsList();
+      }}
+    }} else if (!editingScriptProject) {{
+      editingScriptProject = latestActiveProjectFolder;
+      populateScriptProjectSelect();
+    }}
+    return changed;
+  }}
+
   function populateScriptProjectSelect() {{
-    const currentVal = editingScriptProject || latestProjectName || "Session";
+    const activeProj = latestActiveProjectFolder || latestProjectName || "";
+    const preferredVal = editingScriptProject || activeProj;
     scriptProjectSelect.innerHTML = "";
     const names = [];
     if (authKind === "local" && cachedProjects.length > 0) {{
@@ -7272,30 +7317,40 @@ dialog.confirm-dialog p {{
         }}
       }});
     }}
-    if (latestProjectName && names.indexOf(latestProjectName) === -1) {{
-      names.unshift(latestProjectName);
+    if (activeProj && names.indexOf(activeProj) === -1) {{
+      names.unshift(activeProj);
+    }}
+    if (editingScriptProject && (authKind !== "local" || cachedProjects.length === 0) && names.indexOf(editingScriptProject) === -1) {{
+      names.push(editingScriptProject);
     }}
     if (names.length === 0) {{
-      names.push(currentVal);
+      names.push(preferredVal || "Session");
     }}
     names.forEach(function(name) {{
       const opt = document.createElement("option");
       opt.value = name;
-      opt.textContent = name + (name === latestProjectName ? " (Active)" : "");
+      opt.textContent = name + (activeProj && name === activeProj ? " (Active)" : "");
       scriptProjectSelect.appendChild(opt);
     }});
-    if (names.indexOf(currentVal) !== -1) {{
-      scriptProjectSelect.value = currentVal;
+    if (preferredVal) {{
+      if (names.indexOf(preferredVal) !== -1) {{
+        scriptProjectSelect.value = preferredVal;
+      }} else if (activeProj && names.indexOf(activeProj) !== -1) {{
+        scriptProjectSelect.value = activeProj;
+      }} else {{
+        scriptProjectSelect.value = names[0];
+      }}
+      editingScriptProject = scriptProjectSelect.value;
     }} else {{
       scriptProjectSelect.value = names[0];
     }}
-    editingScriptProject = scriptProjectSelect.value;
     scriptProjectSelect.disabled = (authKind !== "local");
   }}
 
   async function loadScriptForProject(projName) {{
-    const target = (projName || latestProjectName || "").trim();
+    const target = (projName || latestActiveProjectFolder || latestProjectName || "").trim();
     if (!target) return;
+    const reqSeq = ++scriptLoadSeq;
     editingScriptProject = target;
     populateScriptProjectSelect();
     scriptStatusMsg.textContent = "Loading script for " + target + "...";
@@ -7303,8 +7358,10 @@ dialog.confirm-dialog p {{
     try {{
       const resp = await fetch("/api/script?project=" + encodeURIComponent(target), {{ cache: "no-store" }});
       const data = await resp.json();
+      if (reqSeq !== scriptLoadSeq) return;
       if (resp.ok && data.ok) {{
         editingScriptProject = data.project_name || target;
+        populateScriptProjectSelect();
         scriptEditor.innerHTML = data.html || "";
         scriptStatusMsg.textContent = "Loaded /storage/" + editingScriptProject + "/script.html";
         scriptStatusMsg.style.color = "#8B949E";
@@ -7313,13 +7370,14 @@ dialog.confirm-dialog p {{
         scriptStatusMsg.style.color = "#FFA198";
       }}
     }} catch (_e) {{
+      if (reqSeq !== scriptLoadSeq) return;
       scriptStatusMsg.textContent = "Network error loading script.";
       scriptStatusMsg.style.color = "#FFA198";
     }}
   }}
 
   async function saveCurrentScript() {{
-    const target = (scriptProjectSelect.value || editingScriptProject || latestProjectName || "").trim();
+    const target = (scriptProjectSelect.value || editingScriptProject || latestActiveProjectFolder || latestProjectName || "").trim();
     if (!target) return;
     btnSaveScript.disabled = true;
     scriptStatusMsg.textContent = "Saving & syncing to Prompter...";
@@ -7375,7 +7433,7 @@ dialog.confirm-dialog p {{
     loadScriptForProject(scriptProjectSelect.value);
   }});
   btnReloadScript.addEventListener("click", function() {{
-    loadScriptForProject(scriptProjectSelect.value || editingScriptProject || latestProjectName);
+    loadScriptForProject(scriptProjectSelect.value || editingScriptProject || latestActiveProjectFolder || latestProjectName);
   }});
   btnSaveScript.addEventListener("click", saveCurrentScript);
 
@@ -7400,6 +7458,13 @@ dialog.confirm-dialog p {{
         return;
       }}
       cachedProjects = Array.isArray(data.projects) ? data.projects : [];
+      if (data.active_project) {{
+        handleActiveProjectUpdate(
+          latestActiveProjectFolder === data.active_project ? latestProjectName : data.active_project,
+          data.active_project,
+          {{ skipProjectsRefresh: true }}
+        );
+      }}
       populateScriptProjectSelect();
       renderProjectsTable(cachedProjects, Boolean(data.is_recording));
     }} catch (_e) {{
@@ -7473,6 +7538,7 @@ dialog.confirm-dialog p {{
           }});
           const d = await r.json();
           if (r.ok && d.ok) {{
+            handleActiveProjectUpdate(d.project_name, d.project_name, {{ skipProjectsRefresh: true }});
             showProjectsFeedback("Active project switched to '" + d.project_name + "'.", false);
             refreshProjectsList();
           }} else {{
@@ -7497,6 +7563,14 @@ dialog.confirm-dialog p {{
         }});
         const d = await r.json();
         if (r.ok && d.ok) {{
+          if (proj.is_active_project) {{
+            handleActiveProjectUpdate(d.project_name, d.project_name, {{ skipProjectsRefresh: true }});
+          }} else if (editingScriptProject === proj.project_name) {{
+            editingScriptProject = d.project_name;
+            if (activeNavTab === "script") {{
+              loadScriptForProject(editingScriptProject);
+            }}
+          }}
           showProjectsFeedback("Renamed project to '" + d.project_name + "'.", false);
           refreshProjectsList();
         }} else {{
@@ -7526,6 +7600,13 @@ dialog.confirm-dialog p {{
       const d = await r.json();
       if (r.ok && d.ok) {{
         newProjectNameInput.value = "";
+        if (d.active_project) {{
+          handleActiveProjectUpdate(
+            latestActiveProjectFolder === d.active_project ? latestProjectName : d.active_project,
+            d.active_project,
+            {{ skipProjectsRefresh: true }}
+          );
+        }}
         showProjectsFeedback("Created project '" + d.project_name + "'.", false);
         refreshProjectsList();
       }} else {{
