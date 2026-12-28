@@ -70,6 +70,12 @@ An optimized **Alpine Linux** kiosk configuration and fullscreen studio applicat
   - Designed for vendor-agnostic smart home integration via **Home Assistant** (or any local automation server) so you can turn on an **On-Air light** and turn off a **room fan** while recording, then restore both when finished—while keeping Google Home voice control working in parallel.
   - Supports an optional **Stop Delay** debounce (`0–60s`, cancelled if recording restarts within the window), optional `Authorization` & custom headers, self-signed HTTPS toggle, live **Test Webhook Now** verification, and configuration from both **Settings & Samba → Automations & Webhooks** and the **Remote Producer Admin Web UI**.
   - Standardized JSON payload (`POST`/`PUT`): `event`, `state` (`recording` | `paused` | `idle`), `on_air`, `recording_active`, `paused`, `auto_paused`, `project`, `filename`, `studio_mode`, `hostname`, `timestamp`, and `test`.
+  - **Home Assistant Setup (Built-in — No Plugin Needed)**:
+    1. Go to **Settings → Automations & Scenes → Create Automation**.
+    2. Click **Add Trigger → Other triggers → Webhook** and enter a **Webhook ID** (e.g., `alpine_studio`).
+    3. Click the gear icon next to the Webhook ID and make sure **POST** is allowed (and **Local only** is checked if both machines are on the same LAN).
+    4. Paste `http://<your-HA-IP>:8123/api/webhook/<webhook_id>` into **Default Webhook URL** in **Settings & Samba → Automations & Webhooks** (or the Remote Producer Admin Web UI) — no `Authorization` header or API token is required — and click **Test Webhook Now**.
+    5. Add your actions to toggle your On-Air light and fan (or switch to **Edit in YAML** and paste the example below).
   - Ready-to-use Home Assistant automation YAML example:
     ```yaml
     alias: Alpine Studio On-Air & Fan

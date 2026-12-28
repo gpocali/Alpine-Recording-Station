@@ -890,6 +890,11 @@ class HelpDialog(QDialog):
                 "<code>paused</code>, <code>project</code>, and <code>filename</code>.<br>"
                 "• <b>Stop Delay:</b> Optional debounce timer (0–60s) delays <code>recording_stopped</code> so "
                 "quick retakes don't cycle room fans or lights.<br>"
+                "• <b>Home Assistant Setup (Built-in — No Plugin Needed):</b> Go to "
+                "<b>Settings → Automations &amp; Scenes → Create Automation → Add Trigger → Other triggers → Webhook</b>, "
+                "enter a Webhook ID (e.g. <code>alpine_studio</code>), click the gear icon to allow <b>POST</b> "
+                "(and <b>Local only</b> on LAN), then paste <code>http://&lt;HA-IP&gt;:8123/api/webhook/&lt;id&gt;</code> "
+                "into <b>Default Webhook URL</b> (no <code>Authorization</code> header required) and click <b>Test Webhook Now</b>.<br>"
                 "• Configure and test from <b>Settings && Samba → Automations && Webhooks</b> or from the "
                 "<b>Remote Producer Admin Web UI</b>."
             ),

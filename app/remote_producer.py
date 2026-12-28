@@ -6007,7 +6007,14 @@ dialog.confirm-dialog p {{
           <div class="info-box mono-pre" id="webhook-last-delivery" style="margin-top:10px;">Last Delivery: None yet.</div>
 
           <div class="settings-subcard" style="margin-top:14px;">
-            <h3>Home Assistant Quick Setup Example (YAML)</h3>
+            <h3>Home Assistant Quick Setup Guide (Built-in — No Plugin Needed)</h3>
+            <ol style="margin:0 0 12px 18px; padding:0; font-size:12px; color:#C9D1D9; line-height:1.55;">
+              <li>In Home Assistant (built-in — no plugin or add-on needed), go to <strong>Settings → Automations &amp; Scenes → Create Automation</strong>.</li>
+              <li>Click <strong>Add Trigger → Other triggers → Webhook</strong> and enter a <strong>Webhook ID</strong> (e.g. <code>alpine_studio</code>).</li>
+              <li>Click the gear icon next to the Webhook ID and make sure <strong>POST</strong> is allowed (and <strong>Local only</strong> is checked if both machines are on the same LAN).</li>
+              <li>Paste <code>http://&lt;your-HA-IP&gt;:8123/api/webhook/&lt;webhook_id&gt;</code> into <strong>Default Webhook URL</strong> above (no <code>Authorization</code> header required) and click <strong>Test Webhook Now</strong>.</li>
+              <li>Add your actions to toggle your On-Air light and fan (or switch to <strong>Edit in YAML</strong> and paste the example below).</li>
+            </ol>
             <pre class="update-log-box mono-pre" style="margin:0;">alias: Alpine Studio On-Air &amp; Fan
 triggers:
   - trigger: webhook

@@ -673,10 +673,15 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.webhook_status_label)
 
         payload_box = QLabel(
+            "Home Assistant UI Setup (Built-in — No Plugin or Auth Token Needed):\n"
+            "  1. In Home Assistant, go to Settings → Automations & Scenes → Create Automation.\n"
+            "  2. Click Add Trigger → Other triggers → Webhook and enter a Webhook ID (e.g. alpine_studio).\n"
+            "  3. Click the gear icon next to the Webhook ID and ensure POST is allowed (check Local only on LAN).\n"
+            "  4. Paste http://<HA-IP>:8123/api/webhook/alpine_studio into Default Webhook URL above and click Test Webhook Now.\n"
+            "  5. Add actions for your On-Air light/fan (or check '{{ trigger.json.on_air }}' in YAML).\n\n"
             "JSON Payload Fields (POST/PUT): event, state ('recording' | 'paused' | 'idle'), "
             "on_air (true/false), recording_active (true/false), paused (true/false), "
-            "auto_paused, project, filename, studio_mode, hostname, timestamp, test.\n"
-            "Home Assistant trigger tip: check '{{ trigger.json.on_air }}' in your webhook automation."
+            "auto_paused, project, filename, studio_mode, hostname, timestamp, test."
         )
         payload_box.setWordWrap(True)
         payload_box.setStyleSheet(
