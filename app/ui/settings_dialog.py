@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -21,6 +22,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -48,6 +50,13 @@ from app.prompter_engine import (
 )
 from app.samba_manager import SambaManager
 from app.system_updater import SystemUpdater
+from app.webhook_manager import (
+    VALID_WEBHOOK_EVENTS,
+    VALID_WEBHOOK_METHODS,
+    WebhookConfig,
+    WebhookDeliveryResult,
+    WebhookManager,
+)
 from app.ui.on_screen_keyboard import OnScreenKeyboardController
 from app.ui.styles import (
     build_main_stylesheet,
@@ -65,6 +74,7 @@ class SettingsDialog(QDialog):
         audio_engine: AudioEngine,
         samba_manager: SambaManager,
         system_updater: Optional[SystemUpdater] = None,
+        webhook_manager: Optional[WebhookManager] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -75,6 +85,11 @@ class SettingsDialog(QDialog):
             system_updater
             if system_updater is not None
             else SystemUpdater(config_manager=config_manager)
+        )
+        self.webhook_manager = (
+            webhook_manager
+            if webhook_manager is not None
+            else WebhookManager(config_manager=config_manager)
         )
 
         self.setWindowTitle("Settings & Samba Share Administration")
@@ -99,6 +114,9 @@ class SettingsDialog(QDialog):
         self._update_check_busy = False
         self._pending_check_result: Optional[Dict[str, Any]] = None
         self._last_update_job_state = "idle"
+        self._webhook_test_busy = False
+        self._pending_webhook_test_result: Optional[WebhookDeliveryResult] = None
+        self._webhook_osk_buttons: List[QPushButton] = []
 
         self.osk_controller = OnScreenKeyboardController(
             is_enabled=self._is_osk_enabled,
@@ -116,6 +134,9 @@ class SettingsDialog(QDialog):
         self._update_poll_timer.timeout.connect(self._on_update_poll_tick)
         if self._last_update_job_state == "running":
             self._update_poll_timer.start()
+        self._webhook_test_timer = QTimer(self)
+        self._webhook_test_timer.setInterval(200)
+        self._webhook_test_timer.timeout.connect(self._on_webhook_test_poll_tick)
         self._initializing = False
 
     def _apply_styles(self) -> None:
@@ -141,12 +162,17 @@ class SettingsDialog(QDialog):
         self._build_prompter_tab(self.prompter_tab)
         self.tabs.addTab(self.prompter_tab, "Prompter Settings")
 
-        # Tab 3: Samba Share Access
+        # Tab 3: Automations & Webhooks (Home Assistant)
+        self.webhooks_tab = QWidget()
+        self._build_webhooks_tab(self.webhooks_tab)
+        self.tabs.addTab(self.webhooks_tab, "Automations && Webhooks")
+
+        # Tab 4: Samba Share Access
         self.samba_tab = QWidget()
         self._build_samba_tab(self.samba_tab)
         self.tabs.addTab(self.samba_tab, "Samba Share Administration")
 
-        # Tab 4: System & Software Updates
+        # Tab 5: System & Software Updates
         self.system_tab = QWidget()
         self._build_system_tab(self.system_tab)
         self.tabs.addTab(self.system_tab, "System && Updates")
@@ -457,6 +483,218 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
         layout.addStretch(1)
 
+    def _build_webhooks_tab(self, container: QWidget) -> None:
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background-color: transparent; border: none; }")
+        outer.addWidget(scroll)
+
+        inner = QWidget()
+        scroll.setWidget(inner)
+        layout = QVBoxLayout(inner)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        intro = QLabel(
+            "Send non-blocking HTTP webhooks to Home Assistant (or any local automation server) when "
+            "recording starts, stops, pauses, or resumes. Use a single Default Webhook URL or optional "
+            "per-event override URLs to control On-Air lights, smart plugs, fans, and lighting scenes."
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #8B949E;")
+        layout.addWidget(intro)
+
+        cfg = WebhookConfig.from_settings(self.config_manager.settings)
+        self._webhook_osk_buttons = []
+
+        self.webhook_enabled_chk = QCheckBox(
+            "Enable HTTP Webhooks (Home Assistant / Smart Home Automations)"
+        )
+        self.webhook_enabled_chk.setChecked(cfg.enabled)
+        self.webhook_enabled_chk.setStyleSheet("font-weight: bold;")
+        layout.addWidget(self.webhook_enabled_chk)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        def _make_url_row(initial: str, placeholder: str) -> tuple[QWidget, QLineEdit, QPushButton]:
+            row_w = QWidget()
+            row_l = QHBoxLayout(row_w)
+            row_l.setContentsMargins(0, 0, 0, 0)
+            row_l.setSpacing(6)
+            edit = QLineEdit(initial)
+            edit.setPlaceholderText(placeholder)
+            osk_btn = QPushButton("⌨")
+            osk_btn.setToolTip("Open On-Screen Touch Keyboard")
+            osk_btn.clicked.connect(lambda _c=False, le=edit: self.osk_controller.open_for_line_edit(le))
+            self._webhook_osk_buttons.append(osk_btn)
+            row_l.addWidget(edit, stretch=1)
+            row_l.addWidget(osk_btn)
+            return row_w, edit, osk_btn
+
+        url_w, self.webhook_url_edit, _ = _make_url_row(
+            cfg.url, "e.g. http://homeassistant.local:8123/api/webhook/alpine_studio"
+        )
+        form.addRow("Default Webhook URL:", url_w)
+
+        start_w, self.webhook_start_url_edit, _ = _make_url_row(
+            cfg.on_record_start_url, "Optional override URL for recording_started"
+        )
+        form.addRow("Recording Started URL:", start_w)
+
+        stop_w, self.webhook_stop_url_edit, _ = _make_url_row(
+            cfg.on_record_stop_url, "Optional override URL for recording_stopped"
+        )
+        form.addRow("Recording Stopped URL:", stop_w)
+
+        self.webhook_send_pause_chk = QCheckBox(
+            "Send Pause & Resume Webhook Events (leave off to keep fans off during brief pauses)"
+        )
+        self.webhook_send_pause_chk.setChecked(cfg.send_pause_events)
+        self.webhook_send_pause_chk.toggled.connect(self._on_webhook_pause_toggle_changed)
+        form.addRow("", self.webhook_send_pause_chk)
+
+        pause_w, self.webhook_pause_url_edit, self._webhook_pause_osk_btn = _make_url_row(
+            cfg.on_record_pause_url, "Optional override URL for recording_paused"
+        )
+        form.addRow("Recording Paused URL:", pause_w)
+
+        resume_w, self.webhook_resume_url_edit, self._webhook_resume_osk_btn = _make_url_row(
+            cfg.on_record_resume_url, "Optional override URL for recording_resumed"
+        )
+        form.addRow("Recording Resumed URL:", resume_w)
+
+        self._on_webhook_pause_toggle_changed(cfg.send_pause_events)
+
+        opts_row = QHBoxLayout()
+        opts_row.setContentsMargins(0, 0, 0, 0)
+        opts_row.setSpacing(10)
+
+        self.webhook_method_combo = QComboBox()
+        for method in VALID_WEBHOOK_METHODS:
+            self.webhook_method_combo.addItem(method, method)
+        m_idx = self.webhook_method_combo.findData(cfg.method)
+        self.webhook_method_combo.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+        opts_row.addWidget(QLabel("Method:"))
+        opts_row.addWidget(self.webhook_method_combo)
+
+        self.webhook_stop_delay_spin = QDoubleSpinBox()
+        self.webhook_stop_delay_spin.setRange(0.0, 60.0)
+        self.webhook_stop_delay_spin.setSingleStep(1.0)
+        self.webhook_stop_delay_spin.setDecimals(1)
+        self.webhook_stop_delay_spin.setSuffix(" s")
+        self.webhook_stop_delay_spin.setValue(max(0.0, min(60.0, cfg.stop_delay_sec)))
+        self.webhook_stop_delay_spin.setToolTip(
+            "Delay before sending recording_stopped (cancelled if recording restarts before timer expires)"
+        )
+        opts_row.addWidget(QLabel("Stop Delay:"))
+        opts_row.addWidget(self.webhook_stop_delay_spin)
+
+        self.webhook_timeout_spin = QDoubleSpinBox()
+        self.webhook_timeout_spin.setRange(1.0, 30.0)
+        self.webhook_timeout_spin.setSingleStep(1.0)
+        self.webhook_timeout_spin.setDecimals(1)
+        self.webhook_timeout_spin.setSuffix(" s")
+        self.webhook_timeout_spin.setValue(max(1.0, min(30.0, cfg.timeout_sec)))
+        self.webhook_timeout_spin.setToolTip("HTTP request timeout in seconds (1–30s)")
+        opts_row.addWidget(QLabel("Timeout:"))
+        opts_row.addWidget(self.webhook_timeout_spin)
+        opts_row.addStretch(1)
+        form.addRow("Request Options:", opts_row)
+
+        self.webhook_verify_ssl_chk = QCheckBox(
+            "Verify HTTPS SSL Certificates (uncheck for self-signed local Home Assistant)"
+        )
+        self.webhook_verify_ssl_chk.setChecked(cfg.verify_ssl)
+        form.addRow("", self.webhook_verify_ssl_chk)
+
+        auth_w = QWidget()
+        auth_l = QHBoxLayout(auth_w)
+        auth_l.setContentsMargins(0, 0, 0, 0)
+        auth_l.setSpacing(6)
+        self.webhook_auth_edit = QLineEdit(cfg.auth_header)
+        self.webhook_auth_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.webhook_auth_edit.setPlaceholderText("Optional, e.g. Bearer <token>")
+        self.webhook_auth_toggle_btn = QPushButton("Show")
+        self.webhook_auth_toggle_btn.setCheckable(True)
+        self.webhook_auth_toggle_btn.toggled.connect(self._on_webhook_auth_visibility_toggled)
+        auth_osk_btn = QPushButton("⌨")
+        auth_osk_btn.setToolTip("Open On-Screen Touch Keyboard")
+        auth_osk_btn.clicked.connect(
+            lambda: self.osk_controller.open_for_line_edit(self.webhook_auth_edit)
+        )
+        self._webhook_osk_buttons.append(auth_osk_btn)
+        auth_l.addWidget(self.webhook_auth_edit, stretch=1)
+        auth_l.addWidget(self.webhook_auth_toggle_btn)
+        auth_l.addWidget(auth_osk_btn)
+        form.addRow("Authorization Header:", auth_w)
+
+        self.webhook_headers_edit = QPlainTextEdit(cfg.custom_headers)
+        self.webhook_headers_edit.setPlaceholderText("Optional extra headers, one per line:\nX-Custom-Header: value")
+        self.webhook_headers_edit.setMaximumHeight(72)
+        self.webhook_headers_edit.setStyleSheet(
+            "QPlainTextEdit { background-color: #090C10; color: #C9D1D9; "
+            "border: 1px solid #262C36; border-radius: 6px; "
+            "font-family: monospace; font-size: 12px; padding: 6px; }"
+        )
+        form.addRow("Custom Headers:", self.webhook_headers_edit)
+
+        layout.addLayout(form)
+
+        # Test controls
+        test_box = QGroupBox("Test Webhook")
+        test_row = QHBoxLayout(test_box)
+        test_row.setContentsMargins(12, 8, 12, 8)
+        test_row.setSpacing(10)
+
+        self.webhook_test_event_combo = QComboBox()
+        for evt in VALID_WEBHOOK_EVENTS:
+            self.webhook_test_event_combo.addItem(evt, evt)
+        test_row.addWidget(QLabel("Event:"))
+        test_row.addWidget(self.webhook_test_event_combo)
+
+        self.webhook_test_btn = QPushButton("⚡ Test Webhook Now")
+        self.webhook_test_btn.setToolTip(
+            "Send a test webhook request immediately using the current form values (even before saving)"
+        )
+        self.webhook_test_btn.clicked.connect(self._on_test_webhook_clicked)
+        test_row.addWidget(self.webhook_test_btn)
+        test_row.addStretch(1)
+        layout.addWidget(test_box)
+
+        self.webhook_status_label = QLabel("")
+        self.webhook_status_label.setWordWrap(True)
+        self.webhook_status_label.setStyleSheet("color: #58A6FF;")
+        layout.addWidget(self.webhook_status_label)
+
+        payload_box = QLabel(
+            "JSON Payload Fields (POST/PUT): event, state ('recording' | 'paused' | 'idle'), "
+            "on_air (true/false), recording_active (true/false), paused (true/false), "
+            "auto_paused, project, filename, studio_mode, hostname, timestamp, test.\n"
+            "Home Assistant trigger tip: check '{{ trigger.json.on_air }}' in your webhook automation."
+        )
+        payload_box.setWordWrap(True)
+        payload_box.setStyleSheet(
+            "background-color: #0D1014; color: #8B949E; padding: 8px 10px; "
+            "border-radius: 6px; border: 1px solid #21262D; font-family: monospace; font-size: 11px;"
+        )
+        layout.addWidget(payload_box)
+
+        last_info = self.webhook_manager.get_last_delivery_dict()
+        self.webhook_last_delivery_label = QLabel(
+            f"Last Delivery: {last_info['summary']}" if last_info else "Last Delivery: None yet."
+        )
+        self.webhook_last_delivery_label.setWordWrap(True)
+        self.webhook_last_delivery_label.setStyleSheet("color: #8B949E; font-family: monospace;")
+        layout.addWidget(self.webhook_last_delivery_label)
+
+        layout.addStretch(1)
+
     def _build_samba_tab(self, container: QWidget) -> None:
         layout = QVBoxLayout(container)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -742,9 +980,12 @@ class SettingsDialog(QDialog):
 
         osk_idx = self.osk_combo.findData(bool(settings.on_screen_keyboard))
         self.osk_combo.setCurrentIndex(osk_idx if osk_idx >= 0 else 0)
-        self.samba_osk_btn.setVisible(self._is_osk_enabled())
+        osk_enabled = self._is_osk_enabled()
+        self.samba_osk_btn.setVisible(osk_enabled)
         if hasattr(self, "repo_path_osk_btn"):
-            self.repo_path_osk_btn.setVisible(self._is_osk_enabled())
+            self.repo_path_osk_btn.setVisible(osk_enabled)
+        for btn in getattr(self, "_webhook_osk_buttons", []):
+            btn.setVisible(osk_enabled)
 
         tf_idx = self.clock_time_format_combo.findData(
             str(getattr(settings, "clock_time_format", "12h") or "12h")
@@ -811,6 +1052,37 @@ class SettingsDialog(QDialog):
                 title="Git Repository Path",
                 hint="Directory containing .git and install.sh (blank for auto-detect)",
             )
+        if hasattr(self, "webhook_url_edit"):
+            self.osk_controller.register_line_edit(
+                self.webhook_url_edit,
+                title="Default Webhook URL",
+                hint="e.g. http://homeassistant.local:8123/api/webhook/alpine_studio",
+            )
+            self.osk_controller.register_line_edit(
+                self.webhook_start_url_edit,
+                title="Recording Started Webhook URL",
+                hint="Optional override URL for recording_started",
+            )
+            self.osk_controller.register_line_edit(
+                self.webhook_stop_url_edit,
+                title="Recording Stopped Webhook URL",
+                hint="Optional override URL for recording_stopped",
+            )
+            self.osk_controller.register_line_edit(
+                self.webhook_pause_url_edit,
+                title="Recording Paused Webhook URL",
+                hint="Optional override URL for recording_paused",
+            )
+            self.osk_controller.register_line_edit(
+                self.webhook_resume_url_edit,
+                title="Recording Resumed Webhook URL",
+                hint="Optional override URL for recording_resumed",
+            )
+            self.osk_controller.register_line_edit(
+                self.webhook_auth_edit,
+                title="Webhook Authorization Header",
+                hint="Optional header value, e.g. Bearer <token>",
+            )
         self.osk_controller.attach_to_container(self)
 
     def _is_osk_enabled(self) -> bool:
@@ -824,6 +1096,8 @@ class SettingsDialog(QDialog):
             self.samba_osk_btn.setVisible(enabled)
         if hasattr(self, "repo_path_osk_btn"):
             self.repo_path_osk_btn.setVisible(enabled)
+        for btn in getattr(self, "_webhook_osk_buttons", []):
+            btn.setVisible(enabled)
 
     def _on_open_samba_osk(self) -> None:
         if not self.samba_username_edit.text().strip():
@@ -1023,8 +1297,92 @@ class SettingsDialog(QDialog):
             f"border-radius: 6px; border: 1px solid {border}; font-family: monospace; font-weight: bold;"
         )
 
+    def _on_webhook_pause_toggle_changed(self, checked: bool) -> None:
+        self.webhook_pause_url_edit.setEnabled(bool(checked))
+        self.webhook_resume_url_edit.setEnabled(bool(checked))
+        self._webhook_pause_osk_btn.setEnabled(bool(checked))
+        self._webhook_resume_osk_btn.setEnabled(bool(checked))
+
+    def _on_webhook_auth_visibility_toggled(self, visible: bool) -> None:
+        self.webhook_auth_edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
+        )
+        self.webhook_auth_toggle_btn.setText("Hide" if visible else "Show")
+
+    def _collect_webhook_config_from_ui(self) -> WebhookConfig:
+        return WebhookConfig(
+            enabled=bool(self.webhook_enabled_chk.isChecked()),
+            url=self.webhook_url_edit.text().strip(),
+            on_record_start_url=self.webhook_start_url_edit.text().strip(),
+            on_record_pause_url=self.webhook_pause_url_edit.text().strip(),
+            on_record_resume_url=self.webhook_resume_url_edit.text().strip(),
+            on_record_stop_url=self.webhook_stop_url_edit.text().strip(),
+            send_pause_events=bool(self.webhook_send_pause_chk.isChecked()),
+            method=str(self.webhook_method_combo.currentData() or "POST").upper(),
+            auth_header=self.webhook_auth_edit.text().strip(),
+            custom_headers=self.webhook_headers_edit.toPlainText(),
+            timeout_sec=float(self.webhook_timeout_spin.value()),
+            verify_ssl=bool(self.webhook_verify_ssl_chk.isChecked()),
+            stop_delay_sec=float(self.webhook_stop_delay_spin.value()),
+        )
+
+    def _on_test_webhook_clicked(self) -> None:
+        if self._webhook_test_busy:
+            return
+        cfg = self._collect_webhook_config_from_ui()
+        event = str(self.webhook_test_event_combo.currentData() or "recording_started")
+        ok_cfg, cfg_err = cfg.validate(require_url_if_enabled=False)
+        if not ok_cfg:
+            self.webhook_status_label.setStyleSheet("color: #F85149; font-weight: bold;")
+            self.webhook_status_label.setText(cfg_err)
+            return
+
+        self._webhook_test_busy = True
+        self._pending_webhook_test_result = None
+        self.webhook_test_btn.setEnabled(False)
+        self.webhook_status_label.setStyleSheet("color: #58A6FF; font-weight: bold;")
+        self.webhook_status_label.setText(f"Sending test '{event}' webhook...")
+        if not self._webhook_test_timer.isActive():
+            self._webhook_test_timer.start()
+
+        project_name = str(self.config_manager.settings.project_name or "Session")
+
+        def _worker() -> None:
+            res = self.webhook_manager.test_webhook(
+                event=event,
+                config_override=cfg,
+                project_name=project_name,
+            )
+            self._pending_webhook_test_result = res
+
+        threading.Thread(target=_worker, daemon=True, name="WebhookTestWorker").start()
+
+    def _on_webhook_test_poll_tick(self) -> None:
+        if self._pending_webhook_test_result is None:
+            return
+        res = self._pending_webhook_test_result
+        self._pending_webhook_test_result = None
+        self._webhook_test_busy = False
+        self.webhook_test_btn.setEnabled(True)
+        self._webhook_test_timer.stop()
+        if res.ok:
+            self.webhook_status_label.setStyleSheet("color: #3FB950; font-weight: bold;")
+            self.webhook_status_label.setText(f"✓ {res.format_summary()}")
+        else:
+            self.webhook_status_label.setStyleSheet("color: #F85149; font-weight: bold;")
+            self.webhook_status_label.setText(f"⚠ {res.format_summary()}")
+        self.webhook_last_delivery_label.setText(f"Last Delivery: {res.format_summary()}")
+
     def _on_save_settings(self) -> None:
+        wh_cfg = self._collect_webhook_config_from_ui()
+        wh_ok, wh_err = wh_cfg.validate(require_url_if_enabled=True)
+        if not wh_ok:
+            self.tabs.setCurrentWidget(self.webhooks_tab)
+            QMessageBox.warning(self, "Invalid Webhook Settings", wh_err)
+            return
+
         s = self.config_manager.settings
+        wh_cfg.apply_to_settings(s)
         dev_id = str(self.input_device_combo.currentData() or "")
         s.input_device = dev_id
         s.output_device = str(self.output_device_combo.currentData() or "same")
@@ -1333,9 +1691,13 @@ class SettingsDialog(QDialog):
     def done(self, result: int) -> None:
         if hasattr(self, "_update_poll_timer") and self._update_poll_timer.isActive():
             self._update_poll_timer.stop()
+        if hasattr(self, "_webhook_test_timer") and self._webhook_test_timer.isActive():
+            self._webhook_test_timer.stop()
         super().done(result)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if hasattr(self, "_update_poll_timer") and self._update_poll_timer.isActive():
             self._update_poll_timer.stop()
+        if hasattr(self, "_webhook_test_timer") and self._webhook_test_timer.isActive():
+            self._webhook_test_timer.stop()
         super().closeEvent(event)

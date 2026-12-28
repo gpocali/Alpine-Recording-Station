@@ -65,6 +65,42 @@ An optimized **Alpine Linux** kiosk configuration and fullscreen studio applicat
     - **Key 3 (`T` — Talkback)**: `Bright Orange` (Talkback Active — local or remote producer), `Dim Teal` (Available), `Off` (Disabled).
     - **Key 4 (`B` — Cough / Mute)**: `Flashing Red` (Mic Muted), `Cyan` (Talkback Unmute Override), `Green` (Mic Live).
   - Includes automatic 4-second USB hotplug detection and a CLI LED test cycle (`alpine-recorder sayo-test`).
+- **Home Assistant & HTTP Webhook Automations**:
+  - Sends non-blocking outgoing HTTP webhooks (`POST`, `PUT`, or `GET`) on recording lifecycle transitions (`recording_started`, `recording_stopped`, and optional `recording_paused` / `recording_resumed`) using a single Default Webhook URL or per-event override URLs.
+  - Designed for vendor-agnostic smart home integration via **Home Assistant** (or any local automation server) so you can turn on an **On-Air light** and turn off a **room fan** while recording, then restore both when finished—while keeping Google Home voice control working in parallel.
+  - Supports an optional **Stop Delay** debounce (`0–60s`, cancelled if recording restarts within the window), optional `Authorization` & custom headers, self-signed HTTPS toggle, live **Test Webhook Now** verification, and configuration from both **Settings & Samba → Automations & Webhooks** and the **Remote Producer Admin Web UI**.
+  - Standardized JSON payload (`POST`/`PUT`): `event`, `state` (`recording` | `paused` | `idle`), `on_air`, `recording_active`, `paused`, `auto_paused`, `project`, `filename`, `studio_mode`, `hostname`, `timestamp`, and `test`.
+  - Ready-to-use Home Assistant automation YAML example:
+    ```yaml
+    alias: Alpine Studio On-Air & Fan
+    triggers:
+      - trigger: webhook
+        webhook_id: alpine_studio
+        allowed_methods: [POST, PUT]
+        local_only: true
+    actions:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ trigger.json.on_air == true }}"
+            sequence:
+              - action: light.turn_on
+                target:
+                  entity_id: light.on_air_light
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.studio_fan
+          - conditions:
+              - condition: template
+                value_template: "{{ trigger.json.on_air == false }}"
+            sequence:
+              - action: light.turn_off
+                target:
+                  entity_id: light.on_air_light
+              - action: switch.turn_on
+                target:
+                  entity_id: switch.studio_fan
+    ```
 - **Post-Boot OpenRC Service on VT7 & Independent `tty1` Console Recovery**:
   - Launches **after** the system boot process completes via a dedicated OpenRC service (`/etc/init.d/alpine-recorder`) on **`VT7`** (`Ctrl+Alt+F7`), leaving **`tty1`–`tty6`** (`Ctrl+Alt+F1`) untouched as standard Linux login consoles for troubleshooting and recovery.
   - Includes crash-loop protection: if Xorg or display drivers fail to initialize, the service stops retrying and logs detailed diagnostics to `/var/log/alpine-recorder.log` and `/var/log/alpine-recorder-xorg.log` without interfering with console login.
@@ -185,6 +221,7 @@ alpine-recorder recover       # Emergency recovery: stop Xorg, clean tty1 config
 - [`app/remote_producer.py`](app/remote_producer.py) — HTTPS + RFC 6455 WebSocket server, session-bound authenticator, and stripped-down Guided VO Remote Producer web console.
 - [`app/session_cli.py`](app/session_cli.py) — Dependency-light CLI client & loopback control plane (`alpine-recorder session`) for retrieving live session keys, terminal QR codes, and toggling/rotating the web interface over SSH.
 - [`app/sayodevice_led.py`](app/sayodevice_led.py) — Hotplug-aware USB HID (`/dev/hidraw*`) & Linux `EV_LED` (`/dev/input/event*`) status LED controller for the SayoDevice 1x4P macro pad.
+- [`app/webhook_manager.py`](app/webhook_manager.py) — Non-blocking, pure-stdlib outgoing HTTP webhook dispatcher for Home Assistant & smart home recording automations.
 - [`app/ui/main_window.py`](app/ui/main_window.py) — Responsive fullscreen PyQt6 studio interface.
 - [`app/ui/file_manager_dialog.py`](app/ui/file_manager_dialog.py) — Fullscreen Storage File Manager across all projects with file playback/renaming/deletion, 2-step confirmed recursive project cleanup/deletion, and live drive utilization.
 - [`app/ui/remote_producer_dialog.py`](app/ui/remote_producer_dialog.py) — Remote Producer session setup, QR code display, passcode rotation, and SSL certificate dialog.

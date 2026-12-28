@@ -4279,5 +4279,146 @@ class TestMuteAutoPauseAndSessionTimeout(unittest.TestCase):
                 app.processEvents()
 
 
+class TestRemoteProducerWebhookApi(unittest.TestCase):
+    """Integration tests for admin-only webhook settings & test endpoints on RemoteProducerServer."""
+
+    def test_admin_webhook_endpoints_and_authorization(self) -> None:
+        import json
+        import ssl
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from app.remote_producer import RemoteProducerServer
+
+        captured: list[dict] = []
+
+        class _HookHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(n) if n > 0 else b"{}"
+                captured.append({"path": self.path, "json": json.loads(raw.decode("utf-8"))})
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        hook_srv = ThreadingHTTPServer(("127.0.0.1", 0), _HookHandler)
+        hook_port = int(hook_srv.server_address[1])
+        hook_thread = threading.Thread(target=hook_srv.serve_forever, daemon=True)
+        hook_thread.start()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cm = ConfigManager(
+                storage_dir=str(base / "storage"), etc_config_dir=str(base / "etc")
+            )
+            ae = AudioEngine(simulate_if_empty=True)
+            sm = SambaManager(cm)
+            srv = RemoteProducerServer(
+                audio_engine=ae,
+                config_manager=cm,
+                samba_manager=sm,
+                host="127.0.0.1",
+                port=0,
+            )
+            srv.web_user_manager.add_user("admin_user", "secret123", role="admin")
+            srv.web_user_manager.add_user("prod_user", "secret123", role="producer")
+            ok = srv.start(port=0)
+            if not ok:
+                hook_srv.shutdown()
+                hook_srv.server_close()
+                hook_thread.join(timeout=2.0)
+                self.skipTest("OpenSSL unavailable to start HTTPS test server")
+
+            ssl_ctx = ssl.create_default_context()
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+            api_base = f"https://127.0.0.1:{srv.port}"
+
+            def _req(method: str, path: str, body: dict | None = None, token: str = "") -> tuple[int, dict]:
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                headers = {"Content-Type": "application/json"}
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                r = urllib.request.Request(f"{api_base}{path}", data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=5.0, context=ssl_ctx) as resp:
+                        return int(resp.status), json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    return int(exc.code), json.loads(exc.read().decode("utf-8"))
+
+            try:
+                admin_acct = srv.web_user_manager.verify_credentials("admin_user", "secret123")
+                prod_acct = srv.web_user_manager.verify_credentials("prod_user", "secret123")
+                assert admin_acct is not None and prod_acct is not None
+                admin_tok = srv.web_user_manager.create_auth_token(admin_acct)
+                prod_tok = srv.web_user_manager.create_auth_token(prod_acct)
+
+                # Non-admin producer must be rejected with 403
+                code_prod, _ = _req(
+                    "POST",
+                    "/api/admin/settings/webhooks",
+                    {"webhook_enabled": True, "webhook_url": f"http://127.0.0.1:{hook_port}/ha"},
+                    token=prod_tok,
+                )
+                self.assertEqual(code_prod, 403)
+
+                # Admin GET /api/admin/settings includes webhooks block
+                code_get, data_get = _req("GET", "/api/admin/settings", token=admin_tok)
+                self.assertEqual(code_get, 200)
+                self.assertIn("webhooks", data_get)
+
+                # Invalid URL rejected with 400
+                code_bad, _ = _req(
+                    "POST",
+                    "/api/admin/settings/webhooks",
+                    {"webhook_enabled": True, "webhook_url": "file:///etc/passwd"},
+                    token=admin_tok,
+                )
+                self.assertEqual(code_bad, 400)
+
+                # Valid save succeeds and persists
+                target_url = f"http://127.0.0.1:{hook_port}/api/webhook/alpine_studio"
+                code_save, data_save = _req(
+                    "POST",
+                    "/api/admin/settings/webhooks",
+                    {
+                        "webhook_enabled": True,
+                        "webhook_url": target_url,
+                        "webhook_stop_delay_sec": 2.0,
+                    },
+                    token=admin_tok,
+                )
+                self.assertEqual(code_save, 200)
+                self.assertTrue(data_save["ok"])
+                self.assertTrue(cm.settings.webhook_enabled)
+                self.assertEqual(cm.settings.webhook_url, target_url)
+
+                # Test webhook endpoint triggers real HTTP POST with test=True
+                code_test, data_test = _req(
+                    "POST",
+                    "/api/admin/settings/webhooks/test",
+                    {"event": "recording_started"},
+                    token=admin_tok,
+                )
+                self.assertEqual(code_test, 200)
+                self.assertTrue(data_test["ok"])
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0]["path"], "/api/webhook/alpine_studio")
+                self.assertTrue(captured[0]["json"]["test"])
+                self.assertTrue(captured[0]["json"]["on_air"])
+            finally:
+                srv.shutdown()
+                hook_srv.shutdown()
+                hook_srv.server_close()
+                hook_thread.join(timeout=2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

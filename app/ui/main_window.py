@@ -57,6 +57,7 @@ from app.remote_producer import RemoteProducerServer
 from app.samba_manager import SambaManager
 from app.sayodevice_led import SayoDeviceLedController
 from app.system_updater import SystemUpdater
+from app.webhook_manager import WebhookManager
 from app.ui.file_manager_dialog import (
     DeleteFileConfirmDialog,
     StorageFileManagerDialog,
@@ -879,6 +880,20 @@ class HelpDialog(QDialog):
                 "authorized Samba user can retrieve takes or clean up disk space."
             ),
             self._build_section_card(
+                "AUTOMATIONS && WEBHOOKS (HOME ASSISTANT)",
+                "Trigger outgoing HTTP webhooks on recording lifecycle events to control smart lighting scenes "
+                "(e.g., an On-Air light), fans, or Home Assistant automations:<br>"
+                "• <b>Events:</b> <code>recording_started</code>, <code>recording_stopped</code>, and optional "
+                "<code>recording_paused</code> / <code>recording_resumed</code>.<br>"
+                "• <b>JSON Payload:</b> Includes <code>event</code>, <code>state</code> (<code>recording</code> / "
+                "<code>paused</code> / <code>idle</code>), <code>on_air</code>, <code>recording_active</code>, "
+                "<code>paused</code>, <code>project</code>, and <code>filename</code>.<br>"
+                "• <b>Stop Delay:</b> Optional debounce timer (0–60s) delays <code>recording_stopped</code> so "
+                "quick retakes don't cycle room fans or lights.<br>"
+                "• Configure and test from <b>Settings && Samba → Automations && Webhooks</b> or from the "
+                "<b>Remote Producer Admin Web UI</b>."
+            ),
+            self._build_section_card(
                 "KEYBOARD SHORTCUTS SUMMARY",
                 "• <code>R</code> or <code>Space</code> : Start / Stop Recording<br>"
                 "• <code>P</code> or <code>Pause</code> : Pause / Resume Recording (or Play / Pause selected take when idle)<br>"
@@ -928,12 +943,18 @@ class MainWindow(QMainWindow):
         remote_producer_server: Optional[RemoteProducerServer] = None,
         ssl_manager: Optional[object] = None,
         sayo_led_controller: Optional[SayoDeviceLedController] = None,
+        webhook_manager: Optional[WebhookManager] = None,
     ) -> None:
         super().__init__()
         self.config_manager = config_manager
         self.audio_engine = audio_engine
         self.samba_manager = samba_manager
         self.system_updater = SystemUpdater(config_manager=self.config_manager)
+        self.webhook_manager = (
+            webhook_manager
+            if webhook_manager is not None
+            else WebhookManager(config_manager=self.config_manager)
+        )
         self._fullscreen_requested = fullscreen
         self.sayo_led_controller = (
             sayo_led_controller
@@ -954,6 +975,7 @@ class MainWindow(QMainWindow):
             self.remote_producer_server.on_settings_changed = self._on_remote_settings_changed_threadsafe
             self.remote_producer_server.samba_manager = self.samba_manager
             self.remote_producer_server.system_updater = self.system_updater
+            self.remote_producer_server.webhook_manager = self.webhook_manager
         else:
             self.remote_producer_server = RemoteProducerServer(
                 audio_engine=self.audio_engine,
@@ -965,6 +987,7 @@ class MainWindow(QMainWindow):
                 on_settings_changed=self._on_remote_settings_changed_threadsafe,
                 samba_manager=self.samba_manager,
                 system_updater=self.system_updater,
+                webhook_manager=self.webhook_manager,
             )
             if getattr(self.config_manager.settings, "remote_producer_enabled", False):
                 self.remote_producer_server.start(
@@ -1726,6 +1749,19 @@ class MainWindow(QMainWindow):
         self._refresh_storage_status()
         self._update_playback_buttons_state()
         self._sync_sayodevice_leds()
+        self._sync_webhooks_state()
+
+    def _sync_webhooks_state(self) -> None:
+        """Fire edge-triggered HTTP webhook automations on recording lifecycle changes."""
+        rec_path = self.audio_engine.current_recording_path
+        self.webhook_manager.update_recording_state(
+            is_recording=self.audio_engine.is_recording,
+            is_paused=self.audio_engine.is_record_paused,
+            is_auto_paused=self.audio_engine.is_auto_paused,
+            project_name=self.config_manager.settings.project_name or "Session",
+            filename=rec_path.name if rec_path is not None else "",
+            studio_mode=bool(self.config_manager.settings.studio_mode),
+        )
 
     def _sync_sayodevice_leds(self) -> None:
         """Synchronize the 4 button LEDs on a connected SayoDevice 1x4P with the live studio state."""
@@ -1996,6 +2032,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._handle_remote_settings_changed_ui)
 
     def _handle_remote_settings_changed_ui(self) -> None:
+        self.webhook_manager.reload_from_settings()
         if not self.audio_engine.is_recording and not self.audio_engine.is_playing:
             self._sync_hardware_state()
         self._refresh_recordings_list()
@@ -2508,9 +2545,11 @@ class MainWindow(QMainWindow):
             audio_engine=self.audio_engine,
             samba_manager=self.samba_manager,
             system_updater=self.system_updater,
+            webhook_manager=self.webhook_manager,
             parent=self,
         )
         if dlg.exec():
+            self.webhook_manager.reload_from_settings()
             self._sync_hardware_state()
             self._refresh_recordings_list()
             self._refresh_clock_display(force=True)
@@ -2792,4 +2831,5 @@ class MainWindow(QMainWindow):
         self.audio_engine.stop_monitoring()
         self.audio_engine.stop_recording()
         self.audio_engine.stop_playback()
+        self.webhook_manager.shutdown()
         super().closeEvent(event)

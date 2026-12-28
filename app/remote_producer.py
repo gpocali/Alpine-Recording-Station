@@ -76,6 +76,12 @@ from app.session_cli import SessionControlServer, build_session_urls, resolve_ru
 from app.ssl_manager import CertificateInfo, SslCertificateManager
 from app.system_updater import SystemUpdater
 from app.web_auth import WebUserAccount, WebUserManager
+from app.webhook_manager import (
+    VALID_WEBHOOK_EVENTS,
+    VALID_WEBHOOK_METHODS,
+    WebhookConfig,
+    WebhookManager,
+)
 
 logger = logging.getLogger("AlpineRecorder.RemoteProducer")
 
@@ -1137,6 +1143,7 @@ class RemoteProducerServer:
         samba_manager: Optional[SambaManager] = None,
         web_user_manager: Optional[WebUserManager] = None,
         system_updater: Optional[SystemUpdater] = None,
+        webhook_manager: Optional[WebhookManager] = None,
         host: str = "0.0.0.0",
         port: Optional[int] = None,
         runtime_dir: Optional[Path | str] = None,
@@ -1159,6 +1166,9 @@ class RemoteProducerServer:
             on_persist_lbu=config_manager.trigger_lbu_commit_async,
         )
         self.system_updater = system_updater or SystemUpdater(
+            config_manager=config_manager,
+        )
+        self.webhook_manager = webhook_manager or WebhookManager(
             config_manager=config_manager,
         )
         self.host = host
@@ -2347,6 +2357,11 @@ class RemoteProducerServer:
             "ssl_key_path": str(getattr(s, "ssl_key_path", "") or ""),
         }
 
+    def _build_webhooks_summary_dict(self) -> Dict[str, Any]:
+        payload = WebhookConfig.from_settings(self.config_manager.settings).to_dict()
+        payload["last_delivery"] = self.webhook_manager.get_last_delivery_dict()
+        return payload
+
     def _build_storage_dict(
         self,
         sample_rate: Optional[int] = None,
@@ -2469,6 +2484,7 @@ class RemoteProducerServer:
             "ssl": self._build_ssl_summary_dict(),
             "web_users": self.web_user_manager.list_users(),
             "system_update": self.system_updater.get_status(),
+            "webhooks": self._build_webhooks_summary_dict(),
         }
 
     def _serve_favicon(
@@ -3425,6 +3441,68 @@ class RemoteProducerServer:
                 {
                     "ok": True,
                     "message": "Prompter settings saved.",
+                },
+            )
+            return
+
+        if path == "/api/admin/settings/webhooks":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            base_cfg = WebhookConfig.from_settings(self.config_manager.settings)
+            cfg = WebhookConfig.from_dict(data, base=base_cfg)
+            ok, err = cfg.validate(require_url_if_enabled=True)
+            if not ok:
+                self._send_json(handler, HTTPStatus.BAD_REQUEST, {"ok": False, "error": err})
+                return
+            cfg.apply_to_settings(self.config_manager.settings)
+            self.config_manager.save(commit_lbu=True)
+            self.webhook_manager.reload_from_settings()
+            self._notify_settings_changed()
+            self._send_json(
+                handler,
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "message": "Webhook automation settings saved.",
+                    "webhooks": self._build_webhooks_summary_dict(),
+                },
+            )
+            return
+
+        if path == "/api/admin/settings/webhooks/test":
+            if self._require_admin(handler, query) is None:
+                return
+            data = self._parse_post_json(handler, raw_body)
+            event = str(data.get("event") or "recording_started").strip()
+            if event not in VALID_WEBHOOK_EVENTS:
+                self._send_json(
+                    handler,
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": f"Unsupported webhook event '{event}'."},
+                )
+                return
+            base_cfg = WebhookConfig.from_settings(self.config_manager.settings)
+            cfg = WebhookConfig.from_dict(data, base=base_cfg)
+            ok_cfg, cfg_err = cfg.validate(require_url_if_enabled=False)
+            if not ok_cfg:
+                self._send_json(handler, HTTPStatus.BAD_REQUEST, {"ok": False, "error": cfg_err})
+                return
+            # Cap interactive web test timeout so requests never stall
+            cfg.timeout_sec = max(1.0, min(10.0, float(cfg.timeout_sec or 5.0)))
+            result = self.webhook_manager.test_webhook(
+                event=event,
+                config_override=cfg,
+                project_name=str(self.config_manager.settings.project_name or "Session"),
+            )
+            self._send_json(
+                handler,
+                HTTPStatus.OK if result.ok else HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": bool(result.ok),
+                    "message": result.format_summary() if result.ok else "",
+                    "error": "" if result.ok else result.format_summary(),
+                    "delivery": result.to_dict(),
                 },
             )
             return
@@ -5714,6 +5792,7 @@ dialog.confirm-dialog p {{
         <nav class="sub-nav-tabs" role="tablist" aria-label="Settings categories">
           <button type="button" class="sub-tab-btn active" id="subtab-audio" role="tab" aria-selected="true" aria-controls="settings-pane-audio">Audio &amp; Recording</button>
           <button type="button" class="sub-tab-btn" id="subtab-prompter" role="tab" aria-selected="false" aria-controls="settings-pane-prompter">Prompter</button>
+          <button type="button" class="sub-tab-btn" id="subtab-webhooks" role="tab" aria-selected="false" aria-controls="settings-pane-webhooks">Automations &amp; Webhooks</button>
           <button type="button" class="sub-tab-btn" id="subtab-samba" role="tab" aria-selected="false" aria-controls="settings-pane-samba">Samba Share</button>
           <button type="button" class="sub-tab-btn" id="subtab-remote" role="tab" aria-selected="false" aria-controls="settings-pane-remote">Remote Producer &amp; SSL</button>
           <button type="button" class="sub-tab-btn" id="subtab-webusers" role="tab" aria-selected="false" aria-controls="settings-pane-webusers">Web UI Logins</button>
@@ -5836,7 +5915,131 @@ dialog.confirm-dialog p {{
           </div>
         </div>
 
-        <!-- Sub-Tab 3: Samba Share Administration -->
+        <!-- Sub-Tab 3: Automations & Webhooks (Home Assistant) -->
+        <div id="settings-pane-webhooks" role="tabpanel" style="display:none;">
+          <p style="margin:0 0 12px; font-size:12px; color:#8B949E;">
+            Send non-blocking HTTP webhooks to <strong>Home Assistant</strong> (or any local automation server) when recording starts, stops, pauses, or resumes — great for controlling On-Air lights, smart plugs, fans, and lighting scenes across any Google Home / Matter / Zigbee device vendor.
+          </p>
+
+          <div class="control-row" style="margin-top:0; margin-bottom:12px;">
+            <label class="switch-label" for="set-webhook-enabled">
+              <input type="checkbox" id="set-webhook-enabled" class="switch-input" role="switch">
+              <span>Enable HTTP Webhooks (Home Assistant / Smart Home Automations)</span>
+            </label>
+          </div>
+
+          <div class="settings-form-grid">
+            <div class="settings-field" style="grid-column: 1 / -1;">
+              <label for="set-webhook-url">Default Webhook URL (single endpoint for all events)</label>
+              <input type="url" id="set-webhook-url" class="text-input mono-input" placeholder="http://homeassistant.local:8123/api/webhook/alpine_studio" autocomplete="off">
+            </div>
+            <div class="settings-field">
+              <label for="set-webhook-start-url">Recording Started URL (Optional Override)</label>
+              <input type="url" id="set-webhook-start-url" class="text-input mono-input" placeholder="Overrides Default URL on recording_started" autocomplete="off">
+            </div>
+            <div class="settings-field">
+              <label for="set-webhook-stop-url">Recording Stopped URL (Optional Override)</label>
+              <input type="url" id="set-webhook-stop-url" class="text-input mono-input" placeholder="Overrides Default URL on recording_stopped" autocomplete="off">
+            </div>
+          </div>
+
+          <div class="control-row" style="margin-top:10px; margin-bottom:10px;">
+            <label class="switch-label" for="set-webhook-send-pause">
+              <input type="checkbox" id="set-webhook-send-pause" class="switch-input" role="switch">
+              <span>Send Pause &amp; Resume Events (leave off to keep fans off during brief pauses)</span>
+            </label>
+          </div>
+
+          <div class="settings-form-grid">
+            <div class="settings-field">
+              <label for="set-webhook-pause-url">Recording Paused URL (Optional Override)</label>
+              <input type="url" id="set-webhook-pause-url" class="text-input mono-input" placeholder="Overrides Default URL on recording_paused" autocomplete="off">
+            </div>
+            <div class="settings-field">
+              <label for="set-webhook-resume-url">Recording Resumed URL (Optional Override)</label>
+              <input type="url" id="set-webhook-resume-url" class="text-input mono-input" placeholder="Overrides Default URL on recording_resumed" autocomplete="off">
+            </div>
+            <div class="settings-field">
+              <label for="set-webhook-method">HTTP Method</label>
+              <select id="set-webhook-method" class="select-input">
+                <option value="POST">POST (JSON payload)</option>
+                <option value="PUT">PUT (JSON payload)</option>
+                <option value="GET">GET (No body)</option>
+              </select>
+            </div>
+            <div class="settings-field">
+              <label>Stop Delay / Timeout (seconds)</label>
+              <div class="settings-inline-pair">
+                <input type="number" id="set-webhook-stop-delay" class="text-input mono-input" min="0" max="60" step="1" value="0" aria-label="Stop delay seconds" title="Delay before sending recording_stopped (cancelled if recording restarts)">
+                <input type="number" id="set-webhook-timeout" class="text-input mono-input" min="1" max="30" step="1" value="5" aria-label="Timeout seconds" title="HTTP request timeout in seconds">
+              </div>
+            </div>
+            <div class="settings-field">
+              <label for="set-webhook-auth">Authorization Header (Optional)</label>
+              <input type="password" id="set-webhook-auth" class="text-input mono-input" placeholder="e.g. Bearer <token>" autocomplete="new-password">
+            </div>
+            <div class="settings-field" style="display:flex; align-items:flex-end;">
+              <label class="switch-label" for="set-webhook-verify-ssl" style="padding-bottom:6px;">
+                <input type="checkbox" id="set-webhook-verify-ssl" class="switch-input" role="switch" checked>
+                <span>Verify HTTPS SSL Certificates</span>
+              </label>
+            </div>
+            <div class="settings-field" style="grid-column: 1 / -1;">
+              <label for="set-webhook-headers">Custom Headers (Optional, one <code>Name: Value</code> per line)</label>
+              <textarea id="set-webhook-headers" class="text-input mono-input" rows="2" placeholder="X-Custom-Header: value"></textarea>
+            </div>
+          </div>
+
+          <div class="settings-actions">
+            <div class="settings-btn-group">
+              <select id="set-webhook-test-event" class="select-input" aria-label="Test webhook event" style="width:auto;">
+                <option value="recording_started">recording_started</option>
+                <option value="recording_stopped">recording_stopped</option>
+                <option value="recording_paused">recording_paused</option>
+                <option value="recording_resumed">recording_resumed</option>
+              </select>
+              <button type="button" class="btn-subtle" id="btn-test-webhook">⚡ Test Webhook Now</button>
+            </div>
+            <button type="button" class="btn-save-inline" id="btn-save-webhooks">Save Webhook Settings</button>
+          </div>
+
+          <div class="settings-feedback" id="webhooks-feedback" role="status"></div>
+          <div class="info-box mono-pre" id="webhook-last-delivery" style="margin-top:10px;">Last Delivery: None yet.</div>
+
+          <div class="settings-subcard" style="margin-top:14px;">
+            <h3>Home Assistant Quick Setup Example (YAML)</h3>
+            <pre class="update-log-box mono-pre" style="margin:0;">alias: Alpine Studio On-Air &amp; Fan
+triggers:
+  - trigger: webhook
+    webhook_id: alpine_studio
+    allowed_methods: [POST, PUT]
+    local_only: true
+actions:
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{{{ trigger.json.on_air == true }}}}"
+        sequence:
+          - action: light.turn_on
+            target:
+              entity_id: light.on_air_light
+          - action: switch.turn_off
+            target:
+              entity_id: switch.studio_fan
+      - conditions:
+          - condition: template
+            value_template: "{{{{ trigger.json.on_air == false }}}}"
+        sequence:
+          - action: light.turn_off
+            target:
+              entity_id: light.on_air_light
+          - action: switch.turn_on
+            target:
+              entity_id: switch.studio_fan</pre>
+          </div>
+        </div>
+
+        <!-- Sub-Tab 4: Samba Share Administration -->
         <div id="settings-pane-samba" role="tabpanel" style="display:none;">
           <p style="margin:0 0 10px; font-size:12px; color:#8B949E;">
             Manage authenticated users for the <code>/storage</code> Samba network share. All files in <code>/storage</code> are permission-masked so authorized users have full read, write, and delete access.
@@ -8020,6 +8223,7 @@ dialog.confirm-dialog p {{
   const subtabButtons = {{
     audio: document.getElementById("subtab-audio"),
     prompter: document.getElementById("subtab-prompter"),
+    webhooks: document.getElementById("subtab-webhooks"),
     samba: document.getElementById("subtab-samba"),
     remote: document.getElementById("subtab-remote"),
     webusers: document.getElementById("subtab-webusers"),
@@ -8028,6 +8232,7 @@ dialog.confirm-dialog p {{
   const settingsPanes = {{
     audio: document.getElementById("settings-pane-audio"),
     prompter: document.getElementById("settings-pane-prompter"),
+    webhooks: document.getElementById("settings-pane-webhooks"),
     samba: document.getElementById("settings-pane-samba"),
     remote: document.getElementById("settings-pane-remote"),
     webusers: document.getElementById("settings-pane-webusers"),
@@ -8063,6 +8268,26 @@ dialog.confirm-dialog p {{
   const setPrompterSpeed = document.getElementById("set-prompter-speed");
   const prompterSettingsFeedback = document.getElementById("prompter-settings-feedback");
   const btnSavePrompterSettings = document.getElementById("btn-save-prompter-settings");
+
+  // Automations & Webhooks elements
+  const setWebhookEnabled = document.getElementById("set-webhook-enabled");
+  const setWebhookUrl = document.getElementById("set-webhook-url");
+  const setWebhookStartUrl = document.getElementById("set-webhook-start-url");
+  const setWebhookStopUrl = document.getElementById("set-webhook-stop-url");
+  const setWebhookSendPause = document.getElementById("set-webhook-send-pause");
+  const setWebhookPauseUrl = document.getElementById("set-webhook-pause-url");
+  const setWebhookResumeUrl = document.getElementById("set-webhook-resume-url");
+  const setWebhookMethod = document.getElementById("set-webhook-method");
+  const setWebhookStopDelay = document.getElementById("set-webhook-stop-delay");
+  const setWebhookTimeout = document.getElementById("set-webhook-timeout");
+  const setWebhookAuth = document.getElementById("set-webhook-auth");
+  const setWebhookVerifySsl = document.getElementById("set-webhook-verify-ssl");
+  const setWebhookHeaders = document.getElementById("set-webhook-headers");
+  const setWebhookTestEvent = document.getElementById("set-webhook-test-event");
+  const btnTestWebhook = document.getElementById("btn-test-webhook");
+  const btnSaveWebhooks = document.getElementById("btn-save-webhooks");
+  const webhooksFeedback = document.getElementById("webhooks-feedback");
+  const webhookLastDelivery = document.getElementById("webhook-last-delivery");
 
   // Samba Share elements
   const sambaUsersList = document.getElementById("samba-users-list");
@@ -8442,6 +8667,61 @@ dialog.confirm-dialog p {{
     }});
   }}
 
+  function syncWebhookPauseFields() {{
+    const enabled = Boolean(setWebhookSendPause && setWebhookSendPause.checked);
+    if (setWebhookPauseUrl) setWebhookPauseUrl.disabled = !enabled;
+    if (setWebhookResumeUrl) setWebhookResumeUrl.disabled = !enabled;
+  }}
+
+  if (setWebhookSendPause) {{
+    setWebhookSendPause.addEventListener("change", syncWebhookPauseFields);
+  }}
+
+  function renderWebhooksSettings(wh) {{
+    if (!wh) return;
+    if (setWebhookEnabled) setWebhookEnabled.checked = Boolean(wh.webhook_enabled);
+    if (setWebhookUrl) setWebhookUrl.value = wh.webhook_url || "";
+    if (setWebhookStartUrl) setWebhookStartUrl.value = wh.webhook_on_record_start_url || "";
+    if (setWebhookStopUrl) setWebhookStopUrl.value = wh.webhook_on_record_stop_url || "";
+    if (setWebhookSendPause) setWebhookSendPause.checked = Boolean(wh.webhook_send_pause_events);
+    if (setWebhookPauseUrl) setWebhookPauseUrl.value = wh.webhook_on_record_pause_url || "";
+    if (setWebhookResumeUrl) setWebhookResumeUrl.value = wh.webhook_on_record_resume_url || "";
+    if (setWebhookMethod) setWebhookMethod.value = String(wh.webhook_method || "POST").toUpperCase();
+    if (setWebhookStopDelay) setWebhookStopDelay.value = String(Number(wh.webhook_stop_delay_sec || 0));
+    if (setWebhookTimeout) setWebhookTimeout.value = String(Number(wh.webhook_timeout_sec || 5));
+    if (setWebhookAuth) setWebhookAuth.value = wh.webhook_auth_header || "";
+    if (setWebhookVerifySsl) setWebhookVerifySsl.checked = wh.webhook_verify_ssl !== false;
+    if (setWebhookHeaders) setWebhookHeaders.value = wh.webhook_custom_headers || "";
+    syncWebhookPauseFields();
+    if (webhookLastDelivery) {{
+      if (wh.last_delivery && wh.last_delivery.summary) {{
+        webhookLastDelivery.textContent = "Last Delivery: " + wh.last_delivery.summary;
+        webhookLastDelivery.className = "info-box mono-pre " + (wh.last_delivery.ok ? "info-ok" : "info-err");
+      }} else {{
+        webhookLastDelivery.textContent = "Last Delivery: None yet.";
+        webhookLastDelivery.className = "info-box mono-pre";
+      }}
+    }}
+  }}
+
+  function collectWebhookPayload() {{
+    return {{
+      webhook_enabled: Boolean(setWebhookEnabled && setWebhookEnabled.checked),
+      webhook_url: setWebhookUrl ? (setWebhookUrl.value || "").trim() : "",
+      webhook_on_record_start_url: setWebhookStartUrl ? (setWebhookStartUrl.value || "").trim() : "",
+      webhook_on_record_stop_url: setWebhookStopUrl ? (setWebhookStopUrl.value || "").trim() : "",
+      webhook_send_pause_events: Boolean(setWebhookSendPause && setWebhookSendPause.checked),
+      webhook_on_record_pause_url: setWebhookPauseUrl ? (setWebhookPauseUrl.value || "").trim() : "",
+      webhook_on_record_resume_url: setWebhookResumeUrl ? (setWebhookResumeUrl.value || "").trim() : "",
+      webhook_method: setWebhookMethod ? setWebhookMethod.value : "POST",
+      webhook_stop_delay_sec: setWebhookStopDelay ? Number(setWebhookStopDelay.value || 0) : 0,
+      webhook_timeout_sec: setWebhookTimeout ? Number(setWebhookTimeout.value || 5) : 5,
+      webhook_auth_header: setWebhookAuth ? (setWebhookAuth.value || "").trim() : "",
+      webhook_verify_ssl: Boolean(setWebhookVerifySsl && setWebhookVerifySsl.checked),
+      webhook_custom_headers: setWebhookHeaders ? (setWebhookHeaders.value || "") : ""
+    }};
+  }}
+
   function renderSslSummary(sslInfo) {{
     if (!sslInfo) return;
     const modeLabel = sslInfo.mode === "self-signed" ? "Self-Signed (Default)" : "Issued / Custom Certificate";
@@ -8537,7 +8817,8 @@ dialog.confirm-dialog p {{
     setPrompterScrollMode.value = ps.prompter_scroll_mode === "autoscroll" ? "autoscroll" : "direct";
     setPrompterSpeed.value = String(Math.round(Number(ps.prompter_autoscroll_speed || 45)));
 
-    // Samba, Remote Producer, SSL, Web Users, System Updates
+    // Samba, Webhooks, Remote Producer, SSL, Web Users, System Updates
+    renderWebhooksSettings(data.webhooks);
     renderSambaUsersList((data.samba && data.samba.users) || []);
     renderRemoteSection(data.remote_producer);
     renderSslSummary(data.ssl);
@@ -8639,6 +8920,62 @@ dialog.confirm-dialog p {{
       btnSavePrompterSettings.disabled = false;
     }}
   }});
+
+  if (btnSaveWebhooks) {{
+    btnSaveWebhooks.addEventListener("click", async function() {{
+      btnSaveWebhooks.disabled = true;
+      setSettingsFeedback(webhooksFeedback, "Saving webhook settings...", false);
+      try {{
+        const r = await fetch("/api/admin/settings/webhooks", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify(collectWebhookPayload())
+        }});
+        const d = await r.json();
+        if (r.ok && d.ok) {{
+          if (d.webhooks) renderWebhooksSettings(d.webhooks);
+          setSettingsFeedback(webhooksFeedback, "✓ " + (d.message || "Webhook settings saved."), false);
+        }} else {{
+          setSettingsFeedback(webhooksFeedback, d.error || "Failed to save webhook settings.", true);
+        }}
+      }} catch (_e) {{
+        setSettingsFeedback(webhooksFeedback, "Network error saving webhook settings.", true);
+      }} finally {{
+        btnSaveWebhooks.disabled = false;
+      }}
+    }});
+  }}
+
+  if (btnTestWebhook) {{
+    btnTestWebhook.addEventListener("click", async function() {{
+      btnTestWebhook.disabled = true;
+      const evt = setWebhookTestEvent ? setWebhookTestEvent.value : "recording_started";
+      setSettingsFeedback(webhooksFeedback, "Sending test '" + evt + "' webhook...", false);
+      try {{
+        const payload = collectWebhookPayload();
+        payload.event = evt;
+        const r = await fetch("/api/admin/settings/webhooks/test", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify(payload)
+        }});
+        const d = await r.json();
+        if (d.delivery && webhookLastDelivery) {{
+          webhookLastDelivery.textContent = "Last Delivery: " + (d.delivery.summary || "");
+          webhookLastDelivery.className = "info-box mono-pre " + (d.delivery.ok ? "info-ok" : "info-err");
+        }}
+        if (r.ok && d.ok) {{
+          setSettingsFeedback(webhooksFeedback, "✓ " + (d.message || "Webhook test succeeded."), false);
+        }} else {{
+          setSettingsFeedback(webhooksFeedback, "⚠ " + (d.error || "Webhook test failed."), true);
+        }}
+      }} catch (_e) {{
+        setSettingsFeedback(webhooksFeedback, "Network error testing webhook.", true);
+      }} finally {{
+        btnTestWebhook.disabled = false;
+      }}
+    }});
+  }}
 
   // Samba handlers
   async function submitSambaAction(endpoint) {{
