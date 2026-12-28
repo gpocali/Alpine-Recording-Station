@@ -383,10 +383,44 @@ def run_update_worker(
 
     if pyc_files:
         _append_worker_log(log_path, f"--- Restoring {len(pyc_files)} modified tracked bytecode (.pyc) file(s) ---")
-        rc_co, out_co, err_co = _run_git_cmd(git_bin, repo_path, ["checkout", "--", *pyc_files])
+        rc_co, out_co, err_co = _run_git_cmd(git_bin, repo_path, ["checkout", "HEAD", "--", *pyc_files])
         if rc_co != 0:
             detail = (err_co or out_co).strip() or f"exit code {rc_co}"
             return _fail(f"Failed to restore tracked .pyc files: {detail}", exit_code=rc_co)
+
+    # Remove untracked bytecode (.pyc/.pyo) files (including ignored ones) so incoming tracked
+    # bytecode files do not cause git pull --ff-only to abort.
+    rc_untracked, out_untracked, err_untracked = _run_git_cmd(
+        git_bin, repo_path, ["ls-files", "--others", "-z"]
+    )
+    if rc_untracked != 0:
+        detail = (err_untracked or out_untracked).strip() or f"exit code {rc_untracked}"
+        return _fail(f"Failed to list untracked files: {detail}", exit_code=rc_untracked)
+
+    untracked_pyc_paths: List[Path] = []
+    for raw_rel in (out_untracked or "").split("\x00"):
+        rel_path = raw_rel.strip()
+        if not rel_path or not _is_pyc_path(rel_path):
+            continue
+        candidate = repo_path / rel_path
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        try:
+            candidate.resolve().relative_to(repo_path)
+        except (ValueError, OSError):
+            continue
+        untracked_pyc_paths.append(candidate)
+
+    if untracked_pyc_paths:
+        _append_worker_log(
+            log_path,
+            f"--- Removing {len(untracked_pyc_paths)} untracked bytecode (.pyc) file(s) ---",
+        )
+        for target in untracked_pyc_paths:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError as exc:
+                return _fail(f"Failed to remove untracked bytecode file {target}: {exc}", exit_code=1)
 
     # Fetch remote updates
     _write_status(step="fetching", message="Fetching latest commits from remote...")
@@ -866,6 +900,7 @@ class SystemUpdater:
             app_root = str(Path(__file__).resolve().parent.parent)
             env = dict(os.environ)
             env["GIT_TERMINAL_PROMPT"] = "0"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             existing_pp = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = f"{app_root}{os.pathsep}{existing_pp}" if existing_pp else app_root
 
@@ -878,8 +913,8 @@ class SystemUpdater:
             }
             if os.name == "nt":
                 create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-                detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-                popen_kwargs["creationflags"] = create_new_group | detached
+                create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                popen_kwargs["creationflags"] = create_new_group | create_no_window
             else:
                 popen_kwargs["start_new_session"] = True
 

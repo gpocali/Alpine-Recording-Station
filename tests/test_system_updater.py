@@ -154,7 +154,7 @@ class TestSystemUpdaterUnit(unittest.TestCase):
             self.assertFalse(info["dirty"])
             v1_hash = info["commit_hash"]
 
-            # Push v2 commit to bare remote from clone2
+            # Push v2 commit to bare remote from clone2 (including a newly tracked .pyc file)
             (clone2 / "app_file.txt").write_text("v2\n", encoding="utf-8")
             (clone2 / "install.sh").write_text(
                 "import pathlib\n"
@@ -163,7 +163,11 @@ class TestSystemUpdaterUnit(unittest.TestCase):
                 "print('MOCK_INSTALL_DONE_V2')\n",
                 encoding="utf-8",
             )
+            c2_pyc = clone2 / "app" / "__pycache__" / "remote_producer.cpython-314.pyc"
+            c2_pyc.parent.mkdir(parents=True, exist_ok=True)
+            c2_pyc.write_bytes(b"pyc-upstream-314")
             _run_git(clone2, "add", "app_file.txt", "install.sh")
+            _run_git(clone2, "add", "-f", "app/__pycache__/remote_producer.cpython-314.pyc")
             _run_git(clone2, "commit", "-m", "Release v2")
             _run_git(clone2, "push", "origin", "main")
 
@@ -189,8 +193,10 @@ class TestSystemUpdaterUnit(unittest.TestCase):
             self.assertIn("uncommitted", msg.lower())
             _run_git(work, "checkout", "--", "app_file.txt")
 
-            # Modified tracked .pyc file does NOT block and is auto-restored by worker
+            # Modified tracked .pyc file AND untracked conflicting .pyc file do NOT block
+            # and are cleaned automatically by the worker before git pull --ff-only.
             (work / "app" / "__pycache__" / "sample.cpython-312.pyc").write_bytes(b"pyc-dirty")
+            (work / "app" / "__pycache__" / "remote_producer.cpython-314.pyc").write_bytes(b"pyc-local-untracked")
             info_pyc = updater.get_repo_info()
             self.assertFalse(info_pyc["dirty"])
 
@@ -210,8 +216,13 @@ class TestSystemUpdaterUnit(unittest.TestCase):
             self.assertNotEqual(job["after_commit"], v1_hash)
             self.assertEqual((work / "app_file.txt").read_text(encoding="utf-8").strip(), "v2")
             self.assertEqual((work / "install_marker.txt").read_text(encoding="utf-8").strip(), "installed_v2")
+            self.assertEqual(
+                (work / "app" / "__pycache__" / "remote_producer.cpython-314.pyc").read_bytes(),
+                b"pyc-upstream-314",
+            )
             self.assertIn("MOCK_INSTALL_DONE_V2", job["log_tail"])
             self.assertIn("bytecode (.pyc)", job["log_tail"])
+            self.assertIn("untracked bytecode (.pyc)", job["log_tail"])
 
             # Failing install.sh reports failed state and exit code 1
             (clone2 / "install.sh").write_text(
@@ -232,8 +243,8 @@ class TestSystemUpdaterUnit(unittest.TestCase):
                 time.sleep(0.1)
                 job2 = updater.get_job_status()
 
-            self.assertEqual(job2["state"], "failed")
-            self.assertEqual(job2["exit_code"], 1)
+            self.assertEqual(job2["state"], "failed", job2.get("log_tail", ""))
+            self.assertEqual(job2["exit_code"], 1, job2.get("log_tail", ""))
             self.assertIn("MOCK_INSTALL_BOOM", job2["log_tail"])
 
 
