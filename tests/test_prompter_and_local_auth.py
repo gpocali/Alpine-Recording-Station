@@ -17,7 +17,12 @@ import numpy as np
 from app.audio_engine import AudioEngine
 from app.config_manager import ConfigManager
 from app.prompter_engine import (
+    MAX_AUTOSCROLL_SPEED,
+    PrompterScrollController,
     PrompterTracker,
+    WHEEL_SPEED_STEP,
+    apply_zero_detent,
+    compute_paper_roll_metrics,
     extract_spoken_tokens,
     html_to_plain_text,
     sanitize_script_html,
@@ -115,6 +120,171 @@ class TestPrompterEngine(unittest.TestCase):
         self.assertEqual(len(received), 1)
         self.assertFalse(received[0][2])
         self.assertAlmostEqual(float(np.mean(received[0][0])), 0.2, places=3)
+
+    def test_paper_roll_metrics_virtual_lead_in_and_placeholder_lines(self) -> None:
+        # Even with zero leading whitespace in the document (first_content_y=0.0),
+        # virtual lead-in runway allows aligning Line 1 to the read line AND scrolling backward.
+        metrics = compute_paper_roll_metrics(
+            viewport_height=600.0,
+            document_height=1200.0,
+            line_height=48.0,
+            guide_ratio=0.28,
+            first_content_y=0.0,
+        )
+        self.assertGreater(metrics.top_lead_in_px, metrics.guide_y)
+        self.assertGreater(metrics.read_line_start_scroll_y, 0.0)
+        self.assertAlmostEqual(
+            metrics.doc_y_to_viewport_y(0.0, metrics.read_line_start_scroll_y),
+            metrics.guide_y,
+            places=4,
+        )
+        self.assertAlmostEqual(
+            metrics.scroll_y_for_doc_y_at_guide(0.0),
+            metrics.read_line_start_scroll_y,
+            places=4,
+        )
+        # Round-trip viewport <-> document coordinates
+        sy = metrics.read_line_start_scroll_y + 137.25
+        self.assertAlmostEqual(
+            metrics.viewport_y_to_doc_y(metrics.doc_y_to_viewport_y(250.5, sy), sy),
+            250.5,
+            places=4,
+        )
+
+        # At read_line_start_scroll_y, top ~ placeholder lines exist above Line 1 spaced by line_height
+        top_ys_start, bottom_ys_start = metrics.compute_placeholder_line_ys(
+            metrics.read_line_start_scroll_y
+        )
+        self.assertGreaterEqual(len(top_ys_start), 1)
+        self.assertEqual(top_ys_start, sorted(top_ys_start))
+        self.assertLess(top_ys_start[-1], metrics.guide_y)
+        self.assertAlmostEqual(
+            metrics.guide_y - top_ys_start[-1], metrics.line_height, places=4
+        )
+        self.assertEqual(bottom_ys_start, [])
+
+        # Scrolling backward to 0.0 reveals even more ~ placeholder lines above Line 1
+        top_ys_back, _ = metrics.compute_placeholder_line_ys(0.0)
+        self.assertGreater(len(top_ys_back), len(top_ys_start))
+        for i in range(1, len(top_ys_back)):
+            self.assertAlmostEqual(
+                top_ys_back[i] - top_ys_back[i - 1], metrics.line_height, places=4
+            )
+        self.assertGreater(metrics.doc_y_to_viewport_y(0.0, 0.0), metrics.guide_y)
+
+        # Scrolling to the very end allows the last line to reach the read line with trailing ~ markers
+        end_top_ys, end_bottom_ys = metrics.compute_placeholder_line_ys(metrics.max_scroll_y)
+        self.assertEqual(end_top_ys, [])
+        self.assertGreaterEqual(len(end_bottom_ys), 1)
+        self.assertLessEqual(
+            metrics.doc_y_to_viewport_y(metrics.document_height, metrics.max_scroll_y),
+            metrics.guide_y + metrics.viewport_height,
+        )
+
+    def test_bidirectional_wheel_speed_control_with_zero_detent_and_smooth_ramping(self) -> None:
+        ctrl = PrompterScrollController(max_scroll_y=1000.0)
+        ctrl.jump_to(200.0)
+
+        # Wheel down (negative angleDelta) starts & accelerates forward (+ speed)
+        self.assertEqual(ctrl.apply_wheel_speed_delta(-120, WHEEL_SPEED_STEP), 10.0)
+        self.assertTrue(ctrl.velocity_mode_active)
+        self.assertEqual(ctrl.apply_wheel_speed_delta(-120, WHEEL_SPEED_STEP), 20.0)
+
+        # 60 FPS ticking ramps velocity smoothly and produces continuous sub-pixel scroll_y values
+        positions = []
+        velocities = []
+        for _ in range(15):
+            moved, hit = ctrl.tick(1.0 / 60.0)
+            self.assertTrue(moved)
+            self.assertFalse(hit)
+            positions.append(ctrl.scroll_y)
+            velocities.append(ctrl.current_velocity)
+        self.assertTrue(all(positions[i] > positions[i - 1] for i in range(1, len(positions))))
+        self.assertTrue(any(abs(p - round(p)) > 1e-4 for p in positions))
+        self.assertGreater(velocities[-1], velocities[0])
+        self.assertLess(velocities[-1], 20.0)
+
+        # Zero-crossing detent snaps cleanly to 0.0 even from non-multiple speed
+        self.assertEqual(apply_zero_detent(14.0, -20.0), 0.0)
+        self.assertEqual(apply_zero_detent(-14.0, 20.0), 0.0)
+
+        ctrl.set_target_velocity(14.0)
+        self.assertEqual(ctrl.apply_wheel_speed_delta(240, WHEEL_SPEED_STEP), 0.0)
+        self.assertFalse(ctrl.velocity_mode_active)
+
+        # Next wheel up engages reverse (- speed)
+        self.assertEqual(ctrl.apply_wheel_speed_delta(120, WHEEL_SPEED_STEP), -10.0)
+        self.assertTrue(ctrl.velocity_mode_active)
+        self.assertEqual(ctrl.apply_wheel_speed_delta(120, WHEEL_SPEED_STEP), -20.0)
+
+        # Clamping at +/- MAX_AUTOSCROLL_SPEED
+        self.assertEqual(ctrl.set_target_velocity(-MAX_AUTOSCROLL_SPEED - 100.0), -MAX_AUTOSCROLL_SPEED)
+        self.assertEqual(ctrl.set_target_velocity(MAX_AUTOSCROLL_SPEED + 100.0), MAX_AUTOSCROLL_SPEED)
+
+        # Reverse to top boundary auto-stops cleanly at 0.0
+        ctrl.jump_to(5.0)
+        ctrl.set_target_velocity(-200.0)
+        hit_top = False
+        for _ in range(60):
+            _moved, hit_top = ctrl.tick(1.0 / 60.0)
+            if hit_top:
+                break
+        self.assertTrue(hit_top)
+        self.assertEqual(ctrl.scroll_y, 0.0)
+        self.assertFalse(ctrl.velocity_mode_active)
+        self.assertEqual(ctrl.current_velocity, 0.0)
+
+        # Forward to bottom boundary auto-stops cleanly at max_scroll_y
+        ctrl.jump_to(995.0)
+        ctrl.set_target_velocity(200.0)
+        hit_bottom = False
+        for _ in range(60):
+            _moved, hit_bottom = ctrl.tick(1.0 / 60.0)
+            if hit_bottom:
+                break
+        self.assertTrue(hit_bottom)
+        self.assertEqual(ctrl.scroll_y, 1000.0)
+        self.assertFalse(ctrl.velocity_mode_active)
+        self.assertEqual(ctrl.current_velocity, 0.0)
+
+        # Smooth braking decelerates to zero cleanly
+        ctrl.jump_to(300.0)
+        ctrl.set_target_velocity(120.0)
+        for _ in range(20):
+            ctrl.tick(1.0 / 60.0)
+        speed_before_brake = ctrl.current_velocity
+        ctrl.stop_smooth()
+        self.assertFalse(ctrl.velocity_mode_active)
+        ctrl.tick(1.0 / 60.0)
+        self.assertLess(ctrl.current_velocity, speed_before_brake)
+        self.assertGreater(ctrl.current_velocity, 0.0)
+        for _ in range(60):
+            ctrl.tick(1.0 / 60.0)
+        self.assertEqual(ctrl.current_velocity, 0.0)
+
+    def test_smooth_direct_scroll_glides_without_jumping(self) -> None:
+        ctrl = PrompterScrollController(max_scroll_y=1000.0)
+        ctrl.jump_to(200.0)
+        ctrl.glide_by(120.0)
+        self.assertEqual(ctrl.target_scroll_y, 320.0)
+
+        # First frame moves smoothly partway rather than jumping immediately
+        moved, hit = ctrl.tick(1.0 / 60.0)
+        self.assertTrue(moved)
+        self.assertFalse(hit)
+        self.assertGreater(ctrl.scroll_y, 200.0)
+        self.assertLess(ctrl.scroll_y, 320.0)
+
+        # Reversing mid-glide pivots immediately from current scroll_y
+        pos_mid = ctrl.scroll_y
+        ctrl.glide_by(-60.0)
+        self.assertAlmostEqual(ctrl.target_scroll_y, pos_mid - 60.0, places=4)
+
+        # Converges cleanly to target_scroll_y
+        for _ in range(80):
+            ctrl.tick(1.0 / 60.0)
+        self.assertAlmostEqual(ctrl.scroll_y, pos_mid - 60.0, places=3)
+        self.assertFalse(ctrl.is_animating)
 
 
 class TestLocalWebAuthAndHttpsEndpoints(unittest.TestCase):
@@ -453,6 +623,39 @@ class TestPrompterDialogAndSettingsUi(unittest.TestCase):
             self.assertIsNotNone(script_sb)
             self.assertGreaterEqual(script_sb.sizeHint().width(), 38)
             script_sb.sliderMoved.emit(0)
+
+            # Verify sub-pixel hinting preference and virtual lead-in alignment
+            from PyQt6.QtGui import QFont
+
+            self.assertEqual(
+                dlg.script_view.document().defaultFont().hintingPreference(),
+                QFont.HintingPreference.PreferNoHinting,
+            )
+            self.assertGreater(dlg.script_view.read_line_start_scroll_y, 0.0)
+            dlg.scroll_to_top()
+            self.assertAlmostEqual(
+                dlg.script_view.scroll_y,
+                dlg.script_view.read_line_start_scroll_y,
+                places=2,
+            )
+
+            # Verify live bidirectional wheel speed control with zero detent
+            dlg.stop_scroll_smooth()
+            dlg._on_script_wheel(-120, False)
+            self.assertEqual(dlg._autoscroll_speed, WHEEL_SPEED_STEP)
+            self.assertTrue(dlg._autoscroll_running)
+            dlg._on_script_wheel(120, False)
+            self.assertEqual(dlg._autoscroll_speed, 0.0)
+            self.assertFalse(dlg._autoscroll_running)
+            dlg._on_script_wheel(120, False)
+            self.assertEqual(dlg._autoscroll_speed, -WHEEL_SPEED_STEP)
+            self.assertTrue(dlg._autoscroll_running)
+
+            # Verify local edit round-trips cleanly via stacked script_editor
+            dlg._toggle_local_edit()
+            self.assertIs(dlg.script_stack.currentWidget(), dlg.script_editor)
+            dlg._cancel_local_edit()
+            self.assertIs(dlg.script_stack.currentWidget(), dlg.script_view)
         finally:
             dlg.close()
 

@@ -5897,13 +5897,13 @@ dialog.confirm-dialog p {{
             <div class="settings-field">
               <label for="set-prompter-scroll-mode">Default Scroll Mode</label>
               <select id="set-prompter-scroll-mode" class="select-input">
-                <option value="direct">Direct Navigation (Up/Down &amp; Wheel scroll directly)</option>
-                <option value="autoscroll">Autoscroll Cruise (Up/Down &amp; Wheel adjust speed)</option>
+                <option value="direct">Smooth Direct Navigation (Mouse Wheel &amp; Up/Down glide smoothly)</option>
+                <option value="autoscroll">Smooth Wheel Speed Control (Mouse Wheel &amp; Up/Down control live +/− speed)</option>
               </select>
             </div>
             <div class="settings-field">
               <label for="set-prompter-speed">Default Autoscroll Speed (px/sec)</label>
-              <input type="number" id="set-prompter-speed" class="text-input mono-input" min="10" max="240" step="5" value="45">
+              <input type="number" id="set-prompter-speed" class="text-input mono-input" min="5" max="300" step="5" value="45">
             </div>
           </div>
 

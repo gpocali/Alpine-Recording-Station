@@ -455,10 +455,10 @@ class SettingsDialog(QDialog):
 
         self.prompter_scroll_mode_combo = QComboBox()
         self.prompter_scroll_mode_combo.addItem(
-            "Direct Navigation (Up/Down & Mouse Wheel scroll directly)", "direct"
+            "Smooth Direct Navigation (Mouse Wheel & Up/Down glide smoothly)", "direct"
         )
         self.prompter_scroll_mode_combo.addItem(
-            "Autoscroll Cruise (Up/Down & Mouse Wheel adjust scroll speed)", "autoscroll"
+            "Smooth Wheel Speed Control (Mouse Wheel & Up/Down control live +/− speed)", "autoscroll"
         )
         saved_mode = str(getattr(s, "prompter_scroll_mode", "direct") or "direct").lower()
         self.prompter_scroll_mode_combo.setCurrentIndex(1 if saved_mode == "autoscroll" else 0)

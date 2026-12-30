@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+import math
 import re
 import threading
 from dataclasses import dataclass
@@ -20,6 +21,15 @@ DEFAULT_PROMPTER_FONT_SIZE = 36
 MIN_AUTOSCROLL_SPEED = 5.0
 MAX_AUTOSCROLL_SPEED = 300.0
 DEFAULT_AUTOSCROLL_SPEED = 45.0
+
+WHEEL_SPEED_STEP = 10.0
+PROMPTER_GUIDE_RATIO = 0.28
+BLANK_LINE_PLACEHOLDER = "~"
+SPEED_SMOOTHING_TAU_SEC = 0.085
+SPEED_BRAKE_TAU_SEC = 0.055
+DIRECT_SCROLL_TAU_SEC = 0.065
+POSITION_SNAP_EPSILON = 0.15
+VELOCITY_SNAP_EPSILON = 0.25
 
 # ---------------------------------------------------------------------------
 # Rich-Text HTML Sanitizer (Zero External Dependencies)
@@ -504,3 +514,275 @@ class PrompterTracker:
 
             self._current_index = max(0, min(best_idx, len(self._tokens) - 1))
             return (self._current_index, snap.scroll_ratio)
+
+
+# ---------------------------------------------------------------------------
+# Smooth Paper-Roll Geometry & Sub-Pixel Scroll Physics
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PaperRollMetrics:
+    """Layout metrics for a virtual continuous paper-roll teleprompter canvas."""
+
+    viewport_height: float
+    document_height: float
+    line_height: float
+    guide_ratio: float
+    guide_y: float
+    top_lead_in_px: float
+    bottom_lead_out_px: float
+    max_scroll_y: float
+    first_content_y: float = 0.0
+
+    @property
+    def read_line_start_scroll_y(self) -> float:
+        """Scroll offset that aligns Line 1's visual top exactly with the read line."""
+        raw = self.top_lead_in_px + self.first_content_y - self.guide_y
+        return max(0.0, min(self.max_scroll_y, raw))
+
+    def doc_top_y(self, scroll_y: float) -> float:
+        """Viewport Y coordinate of document origin (y=0) at ``scroll_y``."""
+        return self.top_lead_in_px - float(scroll_y)
+
+    def doc_y_to_viewport_y(self, doc_y: float, scroll_y: float) -> float:
+        """Convert a document-space Y coordinate to viewport-space Y."""
+        return self.top_lead_in_px + float(doc_y) - float(scroll_y)
+
+    def viewport_y_to_doc_y(self, viewport_y: float, scroll_y: float) -> float:
+        """Convert a viewport-space Y coordinate to document-space Y."""
+        return float(viewport_y) - self.top_lead_in_px + float(scroll_y)
+
+    def scroll_y_for_doc_y_at_guide(self, doc_y: float) -> float:
+        """Scroll offset that places ``doc_y`` directly on the reading guide line."""
+        raw = self.top_lead_in_px + float(doc_y) - self.guide_y
+        return max(0.0, min(self.max_scroll_y, raw))
+
+    def compute_placeholder_line_ys(self, scroll_y: float) -> Tuple[List[float], List[float]]:
+        """Return visible viewport Y positions for virtual top & bottom blank-line markers."""
+        sy = float(scroll_y)
+        line_h = self.line_height
+        vp_h = self.viewport_height
+
+        # Top lead-in lines above Line 1 (sorted top-to-bottom)
+        first_line_y = self.top_lead_in_px + self.first_content_y - sy
+        top_limit = self.top_lead_in_px + self.first_content_y + line_h
+        top_ys: List[float] = []
+        k = 1
+        while k * line_h <= top_limit:
+            y = first_line_y - k * line_h
+            if y + line_h < 0.0:
+                break
+            if y < vp_h:
+                top_ys.append(y)
+            k += 1
+        top_ys.reverse()
+
+        # Bottom lead-out lines below the last line of the document
+        doc_bottom_y = self.top_lead_in_px + self.document_height - sy
+        bottom_ys: List[float] = []
+        k = 0
+        while k * line_h <= self.bottom_lead_out_px:
+            y = doc_bottom_y + k * line_h
+            if y > vp_h:
+                break
+            if y + line_h > 0.0:
+                bottom_ys.append(y)
+            k += 1
+
+        return (top_ys, bottom_ys)
+
+
+def compute_paper_roll_metrics(
+    viewport_height: float,
+    document_height: float,
+    line_height: float,
+    guide_ratio: float = PROMPTER_GUIDE_RATIO,
+    first_content_y: float = 0.0,
+) -> PaperRollMetrics:
+    """Compute virtual paper-roll bounds with lead-in and lead-out blank-line runway."""
+    vp_h = max(1.0, float(viewport_height))
+    doc_h = max(0.0, float(document_height))
+    line_h = max(12.0, float(line_height))
+    g_ratio = max(0.05, min(0.85, float(guide_ratio)))
+    guide_y = vp_h * g_ratio
+    first_y = max(0.0, float(first_content_y))
+
+    extra_runway = min(line_h * 2.0, vp_h * 0.28)
+    top_lead_in_px = max(guide_y, min(vp_h * 0.65, guide_y + extra_runway))
+    bottom_lead_out_px = max(line_h * 2.0, vp_h - guide_y)
+
+    total_h = top_lead_in_px + doc_h + bottom_lead_out_px
+    max_scroll_y = max(0.0, total_h - vp_h)
+
+    return PaperRollMetrics(
+        viewport_height=vp_h,
+        document_height=doc_h,
+        line_height=line_h,
+        guide_ratio=g_ratio,
+        guide_y=guide_y,
+        top_lead_in_px=top_lead_in_px,
+        bottom_lead_out_px=bottom_lead_out_px,
+        max_scroll_y=max_scroll_y,
+        first_content_y=first_y,
+    )
+
+
+def apply_zero_detent(
+    prev_speed: float,
+    delta: float,
+    max_speed: float = MAX_AUTOSCROLL_SPEED,
+) -> float:
+    """Adjust speed with a clean zero-crossing stop detent clamped to ``[-max_speed, +max_speed]``."""
+    prev = float(prev_speed)
+    d = float(delta)
+    limit = max(0.0, float(max_speed))
+    candidate = prev + d
+    if (prev > 0.0 and candidate <= 0.0) or (prev < 0.0 and candidate >= 0.0):
+        return 0.0
+    return max(-limit, min(limit, candidate))
+
+
+class PrompterScrollController:
+    """Sub-pixel smooth scroll controller supporting bidirectional velocity & damped position glides."""
+
+    def __init__(self, max_scroll_y: float = 0.0) -> None:
+        self.scroll_y: float = 0.0
+        self.target_scroll_y: float = 0.0
+        self.target_velocity: float = 0.0
+        self.current_velocity: float = 0.0
+        self.velocity_mode_active: bool = False
+        self.max_scroll_y: float = max(0.0, float(max_scroll_y))
+
+    def set_bounds(self, max_scroll_y: float, shift_y: float = 0.0) -> None:
+        self.max_scroll_y = max(0.0, float(max_scroll_y))
+        if shift_y != 0.0:
+            self.scroll_y += float(shift_y)
+            self.target_scroll_y += float(shift_y)
+        self.scroll_y = max(0.0, min(self.max_scroll_y, self.scroll_y))
+        self.target_scroll_y = max(0.0, min(self.max_scroll_y, self.target_scroll_y))
+
+    def jump_to(self, y: float) -> None:
+        clamped = max(0.0, min(self.max_scroll_y, float(y)))
+        self.scroll_y = clamped
+        self.target_scroll_y = clamped
+
+    def glide_to(self, target_y: float) -> None:
+        self.velocity_mode_active = False
+        self.target_velocity = 0.0
+        self.current_velocity = 0.0
+        self.target_scroll_y = max(0.0, min(self.max_scroll_y, float(target_y)))
+
+    def glide_by(self, delta_px: float) -> None:
+        self.velocity_mode_active = False
+        self.target_velocity = 0.0
+        self.current_velocity = 0.0
+        d = float(delta_px)
+        remaining = self.target_scroll_y - self.scroll_y
+        if remaining * d < 0.0:
+            base = self.scroll_y
+        else:
+            base = self.target_scroll_y
+        self.target_scroll_y = max(0.0, min(self.max_scroll_y, base + d))
+
+    def set_target_velocity(self, speed_px_per_sec: float) -> float:
+        clamped = max(-MAX_AUTOSCROLL_SPEED, min(MAX_AUTOSCROLL_SPEED, float(speed_px_per_sec)))
+        self.target_velocity = clamped
+        self.velocity_mode_active = abs(clamped) > 1e-6
+        return self.target_velocity
+
+    def adjust_velocity(
+        self,
+        delta_px_per_sec: float,
+        *,
+        from_zero_if_stopped: bool = True,
+    ) -> float:
+        if self.velocity_mode_active:
+            prev = self.target_velocity
+        elif from_zero_if_stopped:
+            prev = 0.0
+        else:
+            prev = self.target_velocity
+        next_speed = apply_zero_detent(prev, delta_px_per_sec, max_speed=MAX_AUTOSCROLL_SPEED)
+        return self.set_target_velocity(next_speed)
+
+    def apply_wheel_speed_delta(
+        self,
+        angle_delta_y: int,
+        step_per_notch: float = WHEEL_SPEED_STEP,
+    ) -> float:
+        notches = -float(angle_delta_y) / 120.0
+        return self.adjust_velocity(notches * float(step_per_notch), from_zero_if_stopped=True)
+
+    def stop_immediate(self) -> None:
+        self.target_velocity = 0.0
+        self.current_velocity = 0.0
+        self.velocity_mode_active = False
+        self.target_scroll_y = self.scroll_y
+
+    def stop_smooth(self) -> None:
+        self.target_velocity = 0.0
+        self.velocity_mode_active = False
+
+    @property
+    def is_animating(self) -> bool:
+        return (
+            self.velocity_mode_active
+            or abs(self.current_velocity) > 0.0
+            or abs(self.target_scroll_y - self.scroll_y) > POSITION_SNAP_EPSILON
+        )
+
+    def tick(self, dt_sec: float) -> Tuple[bool, bool]:
+        """Advance smooth physics by ``dt_sec``.
+
+        Returns ``(moved_or_active, hit_boundary)``.
+        """
+        dt = max(0.0, min(0.05, float(dt_sec)))
+        if dt == 0.0:
+            return (False, False)
+
+        if self.velocity_mode_active or abs(self.current_velocity) > 0.0:
+            tau = SPEED_SMOOTHING_TAU_SEC if self.velocity_mode_active else SPEED_BRAKE_TAU_SEC
+            alpha = 1.0 - math.exp(-dt / tau)
+            self.current_velocity += (self.target_velocity - self.current_velocity) * alpha
+            if not self.velocity_mode_active and abs(self.current_velocity) < VELOCITY_SNAP_EPSILON:
+                self.current_velocity = 0.0
+
+            prev_y = self.scroll_y
+            new_y = prev_y + self.current_velocity * dt
+
+            if new_y <= 0.0 and (self.current_velocity < 0.0 or self.target_velocity < 0.0):
+                self.scroll_y = 0.0
+                self.target_scroll_y = 0.0
+                self.current_velocity = 0.0
+                self.target_velocity = 0.0
+                self.velocity_mode_active = False
+                return (abs(prev_y) > 1e-6, True)
+
+            if new_y >= self.max_scroll_y and (
+                self.current_velocity > 0.0 or self.target_velocity > 0.0
+            ):
+                self.scroll_y = self.max_scroll_y
+                self.target_scroll_y = self.max_scroll_y
+                self.current_velocity = 0.0
+                self.target_velocity = 0.0
+                self.velocity_mode_active = False
+                return (abs(self.max_scroll_y - prev_y) > 1e-6, True)
+
+            self.scroll_y = max(0.0, min(self.max_scroll_y, new_y))
+            self.target_scroll_y = self.scroll_y
+            return (
+                abs(self.scroll_y - prev_y) > 1e-6 or abs(self.current_velocity) > 0.0,
+                False,
+            )
+
+        diff = self.target_scroll_y - self.scroll_y
+        if abs(diff) <= POSITION_SNAP_EPSILON:
+            if diff != 0.0:
+                self.scroll_y = self.target_scroll_y
+                return (True, False)
+            return (False, False)
+
+        alpha = 1.0 - math.exp(-dt / DIRECT_SCROLL_TAU_SEC)
+        self.scroll_y = max(0.0, min(self.max_scroll_y, self.scroll_y + diff * alpha))
+        return (True, False)
